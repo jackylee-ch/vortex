@@ -14,6 +14,7 @@ use vortex_io::filesystem::FileVersion;
 use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
+use vortex_utils::aliases::DefaultHashBuilder;
 
 use crate::footer::Footer;
 
@@ -40,7 +41,7 @@ fn footer_weight_kib(bytes: usize) -> u32 {
 /// also reuses decoded footers when the file must be read to establish its identity.
 #[derive(Clone)]
 pub struct MultiFileSession {
-    footer_cache: moka::sync::Cache<FooterKey, Footer>,
+    footer_cache: moka::sync::Cache<FooterKey, Footer, DefaultHashBuilder>,
 }
 
 impl Default for MultiFileSession {
@@ -62,7 +63,7 @@ impl Default for MultiFileSession {
                             .saturating_add(key_bytes),
                     )
                 })
-                .build(),
+                .build_with_hasher(DefaultHashBuilder::default()),
         }
     }
 }

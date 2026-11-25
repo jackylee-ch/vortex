@@ -227,20 +227,9 @@ impl Footer {
         self
     }
 
-    pub(crate) fn segment_specs_with_metadata(&self) -> Arc<[SegmentSpec]> {
-        Arc::clone(&self.segments_with_metadata)
-    }
-
     /// Where every segment of the file lives, metadata segments included, indexed by id.
     pub(crate) fn segment_locations(&self) -> Arc<[SegmentLocation]> {
-        self.segments_with_metadata
-            .iter()
-            .map(|spec| SegmentLocation {
-                offset: spec.offset,
-                length: spec.length,
-                alignment: spec.alignment,
-            })
-            .collect()
+        Arc::clone(&self.segments_with_metadata)
     }
 
     /// Computes the compressed size in bytes of every field in the file, keyed by field path.
@@ -408,6 +397,16 @@ mod tests {
         let with = segments_with_metadata(&segments, &[("key".to_string(), segment(30, 5))]);
         let spans: Vec<_> = with.iter().map(|s| (s.offset, s.length)).collect();
         assert_eq!(spans, [(0, 10), (10, 20), (30, 5)]);
+    }
+
+    #[test]
+    fn reopened_footer_shares_segment_locations() {
+        let footer = footer_with_metadata_segment(segment(50, 1));
+        let cached = footer.clone();
+        assert!(Arc::ptr_eq(
+            &footer.segment_locations(),
+            &cached.segment_locations()
+        ));
     }
 
     #[test]

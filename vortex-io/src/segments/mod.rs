@@ -10,6 +10,7 @@ mod shared;
 use std::fmt;
 use std::fmt::Display;
 use std::ops::Deref;
+use std::ops::Range;
 use std::sync::Arc;
 
 pub use file::*;
@@ -83,4 +84,11 @@ pub struct SegmentLocation {
     pub length: u32,
     /// Alignment the segment's bytes must have once delivered.
     pub alignment: Alignment,
+}
+
+impl SegmentLocation {
+    /// The byte range occupied by the segment in its source.
+    pub fn byte_range(&self) -> Range<u64> {
+        self.offset..self.offset + u64::from(self.length)
+    }
 }

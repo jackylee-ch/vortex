@@ -445,10 +445,13 @@ impl VortexOpenOptions {
     ) -> VortexResult<HashMap<SegmentId, ByteBuffer>> {
         let mut initial_read_segments = HashMap::default();
 
-        // Iterate `segment_specs_with_metadata` (not just the segment map) so metadata segments
-        // covered by the initial read are cached too. Metadata segments are appended and not
-        // offset-sorted, so we skip per-segment rather than partition on offset.
-        for (idx, segment) in footer.segment_specs_with_metadata().iter().enumerate() {
+        // Only the data segment prefix is sorted. Visit all appended metadata locations even
+        // when none of the data segments starts inside the initial read.
+        let first = footer
+            .segment_map()
+            .partition_point(|segment| segment.offset < initial_offset);
+        let locations = footer.segment_locations();
+        for (idx, segment) in locations.iter().enumerate().skip(first) {
             if segment.offset < initial_offset {
                 continue;
             }
@@ -547,6 +550,7 @@ mod tests {
     use parking_lot::Mutex;
     use vortex_array::IntoArray;
     use vortex_array::buffer::BufferHandle;
+    use vortex_array::dtype::Nullability;
     use vortex_array::memory::BufferAllocatorRef;
     use vortex_array::memory::MemorySessionExt;
     use vortex_buffer::Alignment;
@@ -555,6 +559,7 @@ mod tests {
     use vortex_buffer::ByteBufferMut;
     use vortex_error::vortex_bail;
     use vortex_io::session::RuntimeSession;
+    use vortex_layout::layouts::flat::FlatLayout;
     use vortex_layout::session::LayoutSession;
     use vortex_session::registry::Id;
     use vortex_session::registry::ReadContext;
@@ -883,6 +888,37 @@ mod tests {
             "unexpected error: {err}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn initial_tail_preserves_ids_for_unsorted_metadata() -> VortexResult<()> {
+        let segment = |offset| SegmentSpec {
+            offset,
+            length: 1,
+            alignment: Alignment::none(),
+        };
+        let layout = FlatLayout::new(
+            1,
+            DType::Bool(Nullability::NonNullable),
+            SegmentId::from(0),
+            ReadContext::new([]),
+        );
+        let footer = Footer::new(
+            layout.into_layout(),
+            Arc::from([segment(0), segment(10)]),
+            None,
+            ReadContext::new([]),
+        )
+        .with_metadata_segments(Arc::from([
+            ("first".to_owned(), segment(11)),
+            ("second".to_owned(), segment(5)),
+        ]));
+        let tail = ByteBuffer::copy_from(&[17, 23]);
+        let found = VortexOpenOptions::collect_initial_segments(10, &tail, &footer)?;
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[&SegmentId::from(1)].as_slice(), &[17]);
+        assert_eq!(found[&SegmentId::from(2)].as_slice(), &[23]);
         Ok(())
     }
 
