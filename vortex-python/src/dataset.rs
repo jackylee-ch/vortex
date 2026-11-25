@@ -40,9 +40,9 @@ use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
 use vortex::expr::root;
 use vortex::expr::select;
-use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::file::VortexFile;
+use vortex::file::multi::open_listed_file;
 use vortex::io::filesystem::FileListing;
 use vortex::io::filesystem::FileSystemRef;
 use vortex::io::object_store::ObjectStoreFileSystem;
@@ -286,12 +286,7 @@ async fn open_lazy_file(
     expected_dtype: Option<&DType>,
     first_name: &str,
 ) -> VortexResult<VortexFile> {
-    let source = fs.open_read(&listing.path).await?;
-    let mut options = session().open_options();
-    if let Some(size) = listing.size {
-        options = options.with_file_size(size);
-    }
-    let file = options.open(source).await?;
+    let file = open_listed_file(fs.as_ref(), listing, session(), &|options| options).await?;
     if let Some(expected) = expected_dtype
         && file.dtype() != expected
     {
@@ -936,6 +931,7 @@ async fn discover_source(
             FileListing {
                 path: literal_key,
                 size: None,
+                version: None,
             },
         )]);
     }

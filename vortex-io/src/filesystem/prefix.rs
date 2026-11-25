@@ -9,6 +9,7 @@ use futures::stream::BoxStream;
 use vortex_error::VortexResult;
 
 use crate::VortexReadAt;
+use crate::filesystem::FileCacheKey;
 use crate::filesystem::FileListing;
 use crate::filesystem::FileSystem;
 use crate::filesystem::FileSystemRef;
@@ -64,13 +65,19 @@ impl FileSystem for PrefixFileSystem {
         }))
     }
 
-    async fn open_read(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
-        let mut file = file.clone();
-        file.path = format!("{}{}", self.prefix, file.path.trim_start_matches('/'));
-        self.inner.open_read(&file).await
+    async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
+        self.inner
+            .open_read(&format!("{}{}", self.prefix, path.trim_start_matches('/')))
+            .await
     }
 
-    fn cache_key(&self, file: &FileListing) -> Option<String> {
+    async fn open_listing(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
+        let mut file = file.clone();
+        file.path = format!("{}{}", self.prefix, file.path.trim_start_matches('/'));
+        self.inner.open_listing(&file).await
+    }
+
+    fn cache_key(&self, file: &FileListing) -> Option<FileCacheKey> {
         let mut file = file.clone();
         file.path = format!("{}{}", self.prefix, file.path.trim_start_matches('/'));
         self.inner.cache_key(&file)

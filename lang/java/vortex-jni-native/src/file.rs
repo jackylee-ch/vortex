@@ -22,11 +22,10 @@ use vortex::dtype::FieldMask;
 use vortex::dtype::FieldPath;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
+use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
-use vortex::file::multi::open_cached_with_version;
+use vortex::file::multi::open_listed_file;
 use vortex::file::multi::parse_uri_or_path;
-use vortex::io::VortexReadAt;
-use vortex::io::filesystem::FileVersion;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
@@ -126,28 +125,6 @@ fn metadata_to_java(
     Ok(raw)
 }
 
-/// Open a Vortex file, using the session footer cache when a strong file version is available.
-///
-/// `cache_key` identifies the backing store and file for native storage opens, or the
-/// `NativeReadable`'s name.
-fn open_file(
-    session: &VortexSession,
-    source: Arc<dyn VortexReadAt>,
-    cache_key: Option<&str>,
-    file_size: Option<u64>,
-    file_version: Option<&FileVersion>,
-    include_metadata: bool,
-) -> VortexResult<VortexFile> {
-    RUNTIME.block_on(open_cached_with_version(
-        session,
-        cache_key,
-        source,
-        file_size,
-        file_version,
-        &|options| options.with_include_metadata(include_metadata),
-    ))
-}
-
 /// Collect the user-defined metadata segments of an opened Vortex file.
 fn metadata_segments(file: &VortexFile) -> Vec<(String, ByteBuffer)> {
     file.metadata_segments()
@@ -171,24 +148,19 @@ fn open_uri_file(
     let listing = RUNTIME
         .block_on(fs.head(&path))?
         .ok_or_else(|| vortex_err!("File not found: {uri}"))?;
-    let source = RUNTIME.block_on(fs.open_read(&listing))?;
-    let cache_key = fs.cache_key(&listing);
-
-    Ok(open_file(
+    Ok(RUNTIME.block_on(open_listed_file(
+        fs.as_ref(),
+        &listing,
         session,
-        source,
-        cache_key.as_deref(),
-        listing.versioned_size(),
-        listing.version.as_ref(),
-        include_metadata,
-    )?)
+        &|options| options.with_include_metadata(include_metadata),
+    ))?)
 }
 
 /// Open a Vortex file through a caller-provided `dev.vortex.io.NativeReadable`, so no native
 /// storage client is created.
 ///
 /// `name` is the readable's `name()`, which the interface requires to be stable and unique.
-/// Without a strong file version, opening bypasses the session footer cache.
+/// Each open reads the current footer bytes.
 fn open_readable_file(
     env: &mut jni::Env,
     session: &VortexSession,
@@ -212,15 +184,13 @@ fn open_readable_file(
     let readable = Arc::new(env.new_global_ref(readable)?);
     let source = java_readable(vm, readable, length, coalesce_config, session.handle());
 
-    // Match the normalized identity used by `MultiFileDataSource` for Java readables.
-    let cache_key = name.trim_start_matches('/');
-    Ok(open_file(
-        session,
-        source,
-        Some(cache_key),
-        Some(length),
-        None,
-        include_metadata,
+    Ok(RUNTIME.block_on(
+        session
+            .open_options()
+            .with_footer_cache()
+            .with_file_size(length)
+            .with_include_metadata(include_metadata)
+            .open(source),
     )?)
 }
 
@@ -247,7 +217,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readMetadata(
 /// `dev.vortex.io.NativeReadable`, so no native storage client is created.
 ///
 /// `name` is the readable's `name()`, which the interface requires to be stable and unique.
-/// Without a strong file version, opening bypasses the session footer cache.
+/// Each open reads the current footer bytes.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readMetadataFromReadable(
     mut env: EnvUnowned,
@@ -316,7 +286,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readStatisticsFromReadabl
 /// boundaries: split `i` holds rows `[boundaries[i], boundaries[i + 1])`.
 ///
 /// The splits use the default split policy, following the file's chunk boundaries and subdividing
-/// large chunks. `name` keys the file in the session footer cache, as it does for the scan path.
+/// large chunks.
 ///
 /// `columns` names the top-level columns that the scan reads, and the splits then follow the chunks
 /// of those columns only. A null `columns`, or one that names no column of the file, uses every

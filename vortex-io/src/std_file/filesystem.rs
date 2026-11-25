@@ -14,7 +14,6 @@ use futures::StreamExt;
 use futures::stream;
 use futures::stream::BoxStream;
 use vortex_error::VortexResult;
-use vortex_error::vortex_ensure;
 
 use crate::VortexReadAt;
 use crate::filesystem::FileListing;
@@ -90,13 +89,9 @@ impl FileSystem for StdFileSystem {
             .await
     }
 
-    async fn open_read(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
-        vortex_ensure!(
-            file.version.is_none(),
-            "StdFileSystem does not provide file versions"
-        );
+    async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
         let handle = self.handle.clone();
-        let path = file.path.clone();
+        let path = path.to_owned();
         let reader = self
             .handle
             .spawn_blocking(move || FileReadAt::open(path, handle))

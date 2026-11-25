@@ -10,6 +10,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
+use vortex_file::OpenOptionsSessionExt;
 use vortex_file::WriteOptionsSessionExt;
 use vortex_file::multi::MultiFileSession;
 use vortex_file::multi::open_cached;
@@ -20,6 +21,52 @@ use vortex_session::VortexSession;
 mod common;
 
 use common::enable_all_registered_array_encodings;
+
+#[tokio::test]
+async fn identical_footer_reuses_layout_and_reads_current_metadata() -> VortexResult<()> {
+    let session = VortexSession::empty()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>()
+        .with::<MultiFileSession>();
+    vortex_file::register_default_encodings(&session);
+    enable_all_registered_array_encodings(&session);
+    let mut output = ByteBufferMut::empty();
+    session
+        .write_options()
+        .with_metadata_segment("label", ByteBuffer::copy_from(b"first-label"))
+        .write(&mut output, buffer![1u32].into_array().to_array_stream())
+        .await?;
+    let bytes = output.freeze();
+    let mut replacement = bytes.as_slice().to_vec();
+    let offset = replacement
+        .windows(11)
+        .position(|w| w == b"first-label")
+        .expect("metadata payload");
+    replacement[offset..offset + 11].copy_from_slice(b"other-label");
+    let options = || {
+        session
+            .open_options()
+            .with_footer_cache()
+            .include_metadata()
+    };
+    let first = options().open(Arc::new(bytes)).await?;
+    let other = options()
+        .open(Arc::new(ByteBuffer::from(replacement)))
+        .await?;
+    assert!(Arc::ptr_eq(
+        first.footer().layout(),
+        other.footer().layout()
+    ));
+    assert_eq!(
+        first.metadata_segment("label").map(ByteBuffer::as_slice),
+        Some(b"first-label".as_slice())
+    );
+    assert_eq!(
+        other.metadata_segment("label").map(ByteBuffer::as_slice),
+        Some(b"other-label".as_slice())
+    );
+    Ok(())
+}
 
 #[tokio::test]
 async fn open_cached_rereads_rewritten_file_without_version() -> VortexResult<()> {

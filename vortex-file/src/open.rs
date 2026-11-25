@@ -26,6 +26,7 @@ use vortex_layout::session::LayoutSessionExt;
 use vortex_metrics::DefaultMetricsRegistry;
 use vortex_metrics::Label;
 use vortex_metrics::MetricsRegistry;
+use vortex_session::SessionExt;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -34,6 +35,7 @@ use crate::EOF_SIZE;
 use crate::MAX_POSTSCRIPT_SIZE;
 use crate::VortexFile;
 use crate::footer::Footer;
+use crate::multi::MultiFileSession;
 use crate::segments::BufferSegmentSource;
 use crate::segments::FileSegmentSource;
 use crate::segments::InitialReadSegmentCache;
@@ -68,6 +70,7 @@ pub struct VortexOpenOptions {
     dtype: Option<DType>,
     /// An optional, externally provided, file layout.
     footer: Option<Footer>,
+    cache_footer: bool,
     /// Whether to include user-defined metadata segments when opening the file.
     include_metadata: bool,
     /// A metrics registry for the file.
@@ -91,6 +94,7 @@ pub trait OpenOptionsSessionExt:
             file_size: None,
             dtype: None,
             footer: None,
+            cache_footer: false,
             include_metadata: false,
             metrics_registry: None,
             labels: Vec::default(),
@@ -104,6 +108,14 @@ impl<S: ArraySessionExt + LayoutSessionExt + RuntimeSessionExt + MemorySessionEx
 }
 
 impl VortexOpenOptions {
+    /// Reuse a decoded footer in this session when the opened file has the same serialized
+    /// footer and length. Each open reads and validates its own footer bytes.
+    /// On WebAssembly, opens decode directly without the native session cache.
+    pub fn with_footer_cache(mut self) -> Self {
+        self.cache_footer = true;
+        self
+    }
+
     /// Only share a footer decoded from the file's own layout and embedded dtype.
     pub(crate) fn can_share_footer(&self) -> bool {
         self.footer.is_none() && self.dtype.is_none()
@@ -390,8 +402,10 @@ impl VortexOpenOptions {
             .with_size(file_size)
             .with_some_dtype(self.dtype.clone());
 
+        let cache = (self.cache_footer && self.dtype.is_none() && !cfg!(target_arch = "wasm32"))
+            .then(|| self.session.get::<MultiFileSession>());
         let footer = loop {
-            match deserializer.deserialize()? {
+            match deserializer.deserialize_with_cache(cache.as_deref())? {
                 DeserializeStep::NeedMoreData { offset, len } => {
                     let more_data = read
                         .read_at(offset, len, Alignment::none())

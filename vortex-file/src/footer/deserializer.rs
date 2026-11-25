@@ -25,6 +25,7 @@ use crate::footer::FileStatistics;
 use crate::footer::SegmentSpec;
 use crate::footer::postscript::Postscript;
 use crate::footer::postscript::PostscriptSegment;
+use crate::multi::MultiFileSession;
 
 /// Deserialize a footer from the end of a Vortex file or created from a
 /// [`crate::footer::FooterSerializer`].
@@ -49,7 +50,7 @@ pub struct FooterDeserializer {
     // size of the footer blob rather than the data file described by the footer.
     file_size: Option<u64>,
     // The postscript, once we've parsed it.
-    postscript: Option<Postscript>,
+    postscript: Option<(Postscript, usize)>,
 }
 
 impl FooterDeserializer {
@@ -105,7 +106,14 @@ impl FooterDeserializer {
     ///
     /// Returns the next missing input requirement or the finished [`Footer`].
     pub fn deserialize(&mut self) -> VortexResult<DeserializeStep> {
-        let postscript = if let Some(postscript) = &self.postscript {
+        self.deserialize_with_cache(None)
+    }
+
+    pub(crate) fn deserialize_with_cache(
+        &mut self,
+        cache: Option<&MultiFileSession>,
+    ) -> VortexResult<DeserializeStep> {
+        let (postscript, trailer_len) = if let Some(postscript) = &self.postscript {
             postscript
         } else {
             self.postscript = Some(self.parse_postscript(&self.buffer)?);
@@ -143,28 +151,47 @@ impl FooterDeserializer {
                 )
             })?;
 
-        let mut read_more_offset = initial_offset;
+        let mut footer_offset = file_size - *trailer_len as u64;
         if let Some(dtype_segment) = &dtype_segment {
-            read_more_offset = read_more_offset.min(dtype_segment.offset);
+            footer_offset = footer_offset.min(dtype_segment.offset);
         }
         if let Some(stats_segment) = &postscript.statistics {
-            read_more_offset = read_more_offset.min(stats_segment.offset);
+            footer_offset = footer_offset.min(stats_segment.offset);
         }
-        read_more_offset = read_more_offset.min(postscript.layout.offset);
-        read_more_offset = read_more_offset.min(postscript.footer.offset);
+        footer_offset = footer_offset
+            .min(postscript.layout.offset)
+            .min(postscript.footer.offset);
 
         // Read more bytes if necessary.
-        if read_more_offset < initial_offset {
+        if footer_offset < initial_offset {
             tracing::trace!(
-                "Initial read from {initial_offset} did not cover all footer segments, reading from {read_more_offset}"
+                "Initial read from {initial_offset} did not cover all footer segments, reading from {footer_offset}"
             );
             return Ok(DeserializeStep::NeedMoreData {
-                offset: read_more_offset,
-                len: usize::try_from(initial_offset - read_more_offset)?,
+                offset: footer_offset,
+                len: usize::try_from(initial_offset - footer_offset)?,
             });
         }
 
-        // Now we read our initial segments.
+        let decode = || self.decode(postscript, dtype_segment, initial_offset, file_size);
+        let footer = if let Some(cache) = cache
+            && self.dtype.is_none()
+        {
+            let start = usize::try_from(footer_offset - initial_offset)?;
+            cache.decode(file_size, self.buffer.slice(start..), decode)?
+        } else {
+            decode()?
+        };
+        Ok(DeserializeStep::Done(footer))
+    }
+
+    fn decode(
+        &self,
+        postscript: &Postscript,
+        dtype_segment: Option<&PostscriptSegment>,
+        initial_offset: u64,
+        file_size: u64,
+    ) -> VortexResult<Footer> {
         let dtype = dtype_segment
             .map(|segment| self.parse_dtype(initial_offset, &self.buffer, segment))
             .transpose()?
@@ -213,14 +240,14 @@ impl FooterDeserializer {
             })
             .collect::<VortexResult<Arc<[_]>>>()?;
 
-        Ok(DeserializeStep::Done(self.parse_footer(
+        self.parse_footer(
             initial_offset,
             &self.buffer,
             postscript,
             dtype,
             file_stats,
             metadata,
-        )?))
+        )
     }
 
     /// The current buffer being used for deserialization.
@@ -229,7 +256,7 @@ impl FooterDeserializer {
     }
 
     /// Parse the postscript from the initial read.
-    fn parse_postscript(&self, initial_read: &[u8]) -> VortexResult<Postscript> {
+    fn parse_postscript(&self, initial_read: &[u8]) -> VortexResult<(Postscript, usize)> {
         if initial_read.len() < EOF_SIZE {
             vortex_bail!(
                 "Initial read must be at least EOF_SIZE ({}) bytes",
@@ -266,7 +293,9 @@ impl FooterDeserializer {
             );
         }
 
-        Postscript::read_flatbuffer_bytes(&initial_read[eof_loc - ps_size..eof_loc])
+        let postscript =
+            Postscript::read_flatbuffer_bytes(&initial_read[eof_loc - ps_size..eof_loc])?;
+        Ok((postscript, ps_size + EOF_SIZE))
     }
 
     /// Parse the DType from the initial read.

@@ -7,6 +7,9 @@ use std::any::Any;
 use std::fmt;
 use std::fmt::Debug;
 
+use vortex_buffer::ByteBuffer;
+use vortex_error::VortexResult;
+use vortex_io::filesystem::FileCacheKey;
 use vortex_io::filesystem::FileVersion;
 use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
@@ -14,14 +17,16 @@ use vortex_session::SessionVar;
 
 use crate::footer::Footer;
 
-#[derive(Clone)]
-struct CachedFooter {
-    footer: Footer,
-    version: FileVersion,
+const FOOTER_CACHE_KIB: u64 = 100 * 1024;
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum FooterKey {
+    Version(FileCacheKey, FileVersion),
+    Encoded { file_size: u64, bytes: ByteBuffer },
 }
 
-fn footer_weight_kib(bytes: Option<usize>) -> u32 {
-    let kib = bytes.unwrap_or(10 * 1024).div_ceil(1024).max(1);
+fn footer_weight_kib(bytes: usize) -> u32 {
+    let kib = bytes.div_ceil(1024).max(1);
     u32::try_from(kib).unwrap_or(u32::MAX)
 }
 
@@ -31,23 +36,31 @@ fn footer_weight_kib(bytes: Option<usize>) -> u32 {
 /// avoid redundant footer I/O. The cache is bounded by estimated size and lives as long as
 /// the [`VortexSession`](vortex_session::VortexSession).
 ///
-/// # Future Work
-///
-/// Consider generalizing this cache into [`VortexOpenOptions`](crate::VortexOpenOptions) so
-/// that single-file opens also benefit from session-level footer caching.
+/// [`VortexOpenOptions::with_footer_cache`](crate::VortexOpenOptions::with_footer_cache)
+/// also reuses decoded footers when the file must be read to establish its identity.
 #[derive(Clone)]
 pub struct MultiFileSession {
-    footer_cache: moka::sync::Cache<String, CachedFooter>,
+    footer_cache: moka::sync::Cache<FooterKey, Footer>,
 }
 
 impl Default for MultiFileSession {
     fn default() -> Self {
         Self {
             footer_cache: moka::sync::Cache::builder()
-                // Capacity and weigher are in KB
-                .max_capacity(100 * 1024) // 100MB
-                .weigher(|_k, cached: &CachedFooter| {
-                    footer_weight_kib(cached.footer.approx_byte_size())
+                .max_capacity(FOOTER_CACHE_KIB)
+                .weigher(|key: &FooterKey, footer: &Footer| {
+                    let key_bytes = match key {
+                        FooterKey::Version(key, version) => {
+                            key.path().len() + version.as_str().len()
+                        }
+                        FooterKey::Encoded { bytes, .. } => bytes.len(),
+                    };
+                    footer_weight_kib(
+                        footer
+                            .approx_byte_size()
+                            .unwrap_or(10 * 1024)
+                            .saturating_add(key_bytes),
+                    )
                 })
                 .build(),
         }
@@ -64,22 +77,40 @@ impl Debug for MultiFileSession {
 
 impl MultiFileSession {
     /// Retrieve a cached footer only if it belongs to the supplied file version.
-    pub fn get_footer(&self, path: &str, version: &FileVersion) -> Option<Footer> {
+    pub fn get_footer(&self, path: &FileCacheKey, version: &FileVersion) -> Option<Footer> {
         self.footer_cache
-            .get(path)
-            .filter(|cached| &cached.version == version)
-            .map(|cached| cached.footer)
+            .get(&FooterKey::Version(path.to_owned(), version.clone()))
     }
 
     /// Store a footer under the given file path and version.
-    pub(crate) fn put_footer(&self, path: &str, footer: Footer, version: &FileVersion) {
-        self.footer_cache.insert(
-            path.to_string(),
-            CachedFooter {
-                footer,
-                version: version.clone(),
-            },
-        );
+    pub(crate) fn put_footer(&self, path: &FileCacheKey, footer: Footer, version: &FileVersion) {
+        self.footer_cache
+            .insert(FooterKey::Version(path.to_owned(), version.clone()), footer);
+    }
+
+    pub(crate) fn decode(
+        &self,
+        file_size: u64,
+        bytes: ByteBuffer,
+        decode: impl FnOnce() -> VortexResult<Footer>,
+    ) -> VortexResult<Footer> {
+        // The key alone exceeds the entire budget. Avoid hashing or copying it.
+        if u64::from(footer_weight_kib(bytes.len())) >= FOOTER_CACHE_KIB {
+            return decode();
+        }
+        let probe = FooterKey::Encoded {
+            file_size,
+            bytes: bytes.clone(),
+        };
+        if let Some(footer) = self.footer_cache.get(&probe) {
+            return Ok(footer);
+        }
+        // A small footer may be a slice of a much larger initial read. Retain only its bytes.
+        let key = FooterKey::Encoded {
+            file_size,
+            bytes: ByteBuffer::copy_from(bytes.as_slice()),
+        };
+        Ok(self.footer_cache.try_get_with(key, decode)?)
     }
 }
 
@@ -109,7 +140,7 @@ mod tests {
 
     #[test]
     fn small_footers_count_toward_capacity() {
-        assert_eq!(footer_weight_kib(Some(100)), 1);
-        assert_eq!(footer_weight_kib(Some(1025)), 2);
+        assert_eq!(footer_weight_kib(100), 1);
+        assert_eq!(footer_weight_kib(1025), 2);
     }
 }

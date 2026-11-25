@@ -5,9 +5,10 @@
 
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
+use std::sync::Weak;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -18,6 +19,8 @@ use object_store::ObjectStoreExt;
 use vortex_error::VortexResult;
 
 use crate::VortexReadAt;
+use crate::compat::Compat;
+use crate::filesystem::FileCacheKey;
 use crate::filesystem::FileListing;
 use crate::filesystem::FileSystem;
 use crate::filesystem::FileVersion;
@@ -25,13 +28,32 @@ use crate::object_store::ObjectStoreReadAt;
 use crate::object_store::object_path_from_literal;
 use crate::runtime::Handle;
 
+// A weak reference keeps the allocation address unique while a key is cached without
+// keeping the storage client or its credentials alive.
+#[derive(Clone, Debug)]
+pub(crate) struct StoreIdentity(Weak<dyn ObjectStore>);
+
+impl PartialEq for StoreIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for StoreIdentity {}
+
+impl Hash for StoreIdentity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.as_ptr().cast::<()>().hash(state);
+    }
+}
+
 /// A [`FileSystem`] backed by an [`ObjectStore`].
 // TODO(ngates): we could consider spawning a driver task inside this file system such that we can
 //  apply concurrency limits to the overall object store, rather than on a per-file basis.
 pub struct ObjectStoreFileSystem {
     store: Arc<dyn ObjectStore>,
     handle: Handle,
-    cache_namespace: u64,
+    identity: StoreIdentity,
 }
 
 impl Debug for ObjectStoreFileSystem {
@@ -45,13 +67,17 @@ impl Debug for ObjectStoreFileSystem {
 impl ObjectStoreFileSystem {
     /// Create a new filesystem backed by the given object store and runtime handle.
     pub fn new(store: Arc<dyn ObjectStore>, handle: Handle) -> Self {
-        static NEXT_CACHE_NAMESPACE: AtomicU64 = AtomicU64::new(0);
-
         Self {
+            identity: StoreIdentity(Arc::downgrade(&store)),
             store,
             handle,
-            cache_namespace: NEXT_CACHE_NAMESPACE.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    /// Run storage requests in a Tokio context, retaining the backing store's cache identity.
+    pub fn with_tokio_compat(mut self) -> Self {
+        self.store = Arc::new(Compat::new(self.store));
+        self
     }
 
     /// Create a new filesystem backed by a local file system object store and the given runtime
@@ -106,7 +132,15 @@ impl FileSystem for ObjectStoreFileSystem {
         }
     }
 
-    async fn open_read(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
+    async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
+        Ok(Arc::new(ObjectStoreReadAt::new(
+            Arc::clone(&self.store),
+            object_path_from_literal(path),
+            self.handle.clone(),
+        )))
+    }
+
+    async fn open_listing(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
         Ok(Arc::new(
             ObjectStoreReadAt::new(
                 Arc::clone(&self.store),
@@ -117,11 +151,8 @@ impl FileSystem for ObjectStoreFileSystem {
         ))
     }
 
-    fn cache_key(&self, file: &FileListing) -> Option<String> {
-        Some(format!(
-            "object-store:{}:{}",
-            self.cache_namespace, file.path
-        ))
+    fn cache_key(&self, file: &FileListing) -> Option<FileCacheKey> {
+        Some(FileCacheKey::in_store(&file.path, self.identity.clone()))
     }
 
     async fn delete(&self, path: &str) -> VortexResult<()> {
@@ -196,7 +227,7 @@ mod tests {
         fs.store
             .put(&object_path_from_literal("data.vortex"), vec![0; 8].into())
             .await?;
-        assert_eq!(fs.open_read(&listing).await?.size().await?, 8);
+        assert_eq!(fs.open_listing(&listing).await?.size().await?, 8);
         Ok(())
     }
 
@@ -206,7 +237,9 @@ mod tests {
         let fs_b = memory_fs(&[("a/shared.vortex", 1)]).await?;
         let listing = fs_a.head("a/shared.vortex").await?.expect("file exists");
         let key_a = fs_a.cache_key(&listing);
-        assert_eq!(key_a, fs_a.cache_key(&listing));
+        let alias = ObjectStoreFileSystem::new(Arc::clone(&fs_a.store), fs_a.handle.clone())
+            .with_tokio_compat();
+        assert_eq!(key_a, alias.cache_key(&listing));
         assert_ne!(key_a, fs_b.cache_key(&listing));
 
         let root: FileSystemRef = Arc::new(fs_a);
@@ -280,7 +313,7 @@ mod tests {
         assert_eq!(listing.size, Some(5));
         assert_eq!(listing.version, None);
         // and that literal path reopens the file.
-        assert_eq!(fs.open_read(&listing).await?.size().await?, 5);
+        assert_eq!(fs.open_listing(&listing).await?.size().await?, 5);
         Ok(())
     }
 
@@ -312,7 +345,7 @@ mod tests {
         );
 
         // The returned path reopens the file.
-        assert_eq!(fs.open_read(&expected).await?.size().await?, 5);
+        assert_eq!(fs.open_listing(&expected).await?.size().await?, 5);
         Ok(())
     }
 
@@ -337,7 +370,7 @@ mod tests {
         let exact: Vec<FileListing> = fs_dyn.glob("a~b.vortex")?.try_collect().await?;
         assert_eq!(exact, vec![expected.clone()]);
 
-        assert_eq!(fs.open_read(&expected).await?.size().await?, 5);
+        assert_eq!(fs.open_listing(&expected).await?.size().await?, 5);
         Ok(())
     }
 

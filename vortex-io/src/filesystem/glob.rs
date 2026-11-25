@@ -136,7 +136,7 @@ mod tests {
                 .cloned())
         }
 
-        async fn open_read(&self, _file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
+        async fn open_read(&self, _path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
             vortex_panic!("open_read() should not be called")
         }
 

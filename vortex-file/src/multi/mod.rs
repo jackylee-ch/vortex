@@ -20,7 +20,9 @@ use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_io::VortexReadAt;
+use vortex_io::filesystem::FileCacheKey;
 use vortex_io::filesystem::FileListing;
+use vortex_io::filesystem::FileSystem;
 use vortex_io::filesystem::FileSystemRef;
 use vortex_io::filesystem::FileVersion;
 use vortex_layout::LayoutReaderRef;
@@ -173,7 +175,13 @@ impl MultiFileDataSource {
         // Open first file eagerly for dtype.
         let (first_file_listing, first_fs) = &all_files[0];
         let open_fn = self.open_options_fn.as_ref();
-        let first_file = open_file(first_fs, first_file_listing, &self.session, open_fn).await?;
+        let first_file = open_listed_file(
+            first_fs.as_ref(),
+            first_file_listing,
+            &self.session,
+            open_fn,
+        )
+        .await?;
         let first_reader = first_file.layout_reader()?;
 
         let byte_sizes = std::iter::once(first_file.opened_size)
@@ -227,38 +235,33 @@ fn create_local_filesystem(_session: &VortexSession) -> VortexResult<FileSystemR
     );
 }
 
-/// Open a single Vortex file, checking the session's footer cache.
-async fn open_file(
-    fs: &FileSystemRef,
+/// Open a listed file, honoring its storage version and sharing decoded footers within the session.
+pub async fn open_listed_file(
+    fs: &dyn FileSystem,
     file: &FileListing,
     session: &VortexSession,
     open_options_fn: &(dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync),
 ) -> VortexResult<VortexFile> {
     tracing::trace!(path = %file.path, "opening vortex file");
 
-    let source = fs.open_read(file).await?;
-    let cache_key = fs.cache_key(file);
-    let key = cache_key
-        .as_deref()
-        .or_else(|| file.version.is_none().then_some(file.path.as_str()));
+    let source = fs.open_listing(file).await?;
+    let cache_key = file.version.as_ref().and_then(|_| fs.cache_key(file));
     open_cached_with_version(
         session,
-        key,
         source,
         file.versioned_size(),
-        file.version.as_ref(),
+        cache_key.as_ref().zip(file.version.as_ref()),
         open_options_fn,
     )
     .await
 }
 
-/// Open a Vortex file without reusing or populating the session footer cache.
+/// Open a Vortex file, validating the serialized footer before reusing its decoded layout.
 ///
 /// "key" is the optional cache key provided by user. If it's not found,
 /// source.uri() is probed. If there's no uri(), this function errors.
 ///
-/// Use [`open_cached_with_version`] when a strong file version is available. Without one, reusing a
-/// path-keyed footer could silently read a previous version of a rewritten file.
+/// Use [`open_listed_file`] when a strong file version is available to skip footer I/O.
 pub async fn open_cached(
     session: &VortexSession,
     key: Option<&str>,
@@ -266,54 +269,39 @@ pub async fn open_cached(
     file_size: Option<u64>,
     open_options_fn: &(dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync),
 ) -> VortexResult<VortexFile> {
-    open_cached_with_version(session, key, source, file_size, None, open_options_fn).await
+    if key.is_none() && source.uri().is_none() {
+        vortex_bail!("Missing cache key");
+    }
+    open_cached_with_version(session, source, file_size, None, open_options_fn).await
 }
 
 /// Open a Vortex file, reusing its session-cached footer only for the same file version.
 ///
-/// "key" is the optional cache key provided by user. A versioned open without an explicit key
-/// bypasses both cache lookup and insertion, because `source.uri()` is only a debugging identifier
-/// and need not include the backing store's identity. Explicit keys must include that identity.
-/// A missing file version also disables both
-/// cache operations; in that case the key handling is identical to [`open_cached`]. The source
-/// must be opened from the listing that supplied the version, with its reads pinned to that version.
-pub async fn open_cached_with_version(
+/// Supply a storage-qualified key and a version pinned by the reader to skip footer I/O on a hit.
+/// Otherwise the opener validates the serialized footer against the bytes of the current source.
+async fn open_cached_with_version(
     session: &VortexSession,
-    mut key: Option<&str>,
     source: Arc<dyn VortexReadAt>,
     file_size: Option<u64>,
-    file_version: Option<&FileVersion>,
+    versioned_key: Option<(&FileCacheKey, &FileVersion)>,
     open_options_fn: &(dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync),
 ) -> VortexResult<VortexFile> {
-    let uri = source.uri().cloned();
-    if file_version.is_none() {
-        if key.is_none() {
-            key = uri.as_deref();
-        }
-        if key.is_none() {
-            vortex_bail!("Missing cache key");
-        }
-    }
-
     let mut options = open_options_fn(session.open_options());
     if let Some(size) = file_size {
         options = options.with_file_size(size);
     }
-    if !options.can_share_footer() {
+    if !options.can_share_footer() || cfg!(target_arch = "wasm32") {
         return options.open(source).await;
     }
 
-    if let Some(version) = file_version
-        && let Some(key) = key
+    if let Some((key, version)) = versioned_key
         && let Some(footer) = session.multi_file().get_footer(key, version)
     {
-        options = options.with_footer(footer);
+        return options.with_footer(footer).open(source).await;
     }
 
-    let file = options.open(source).await?;
-    if let Some(version) = file_version
-        && let Some(key) = key
-    {
+    let file = options.with_footer_cache().open(source).await?;
+    if let Some((key, version)) = versioned_key {
         session
             .multi_file()
             .put_footer(key, file.footer().clone(), version);
@@ -332,8 +320,8 @@ struct VortexFileReaderFactory {
 #[async_trait]
 impl LayoutReaderFactory for VortexFileReaderFactory {
     async fn open(&self) -> VortexResult<Option<LayoutReaderRef>> {
-        let file = open_file(
-            &self.fs,
+        let file = open_listed_file(
+            self.fs.as_ref(),
             &self.file,
             &self.session,
             self.open_options_fn.as_ref(),
@@ -364,7 +352,6 @@ mod tests {
     use vortex_expr::Expression;
     use vortex_expr::pack;
     use vortex_io::VortexReadAt;
-    use vortex_io::filesystem::FileSystem;
     use vortex_io::session::RuntimeSession;
     use vortex_layout::session::LayoutSession;
     use vortex_scan::ScanRequest;
@@ -423,12 +410,16 @@ mod tests {
             }))
         }
 
-        async fn open_read(&self, _file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
+        async fn open_read(&self, _path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
             Ok(Arc::new(self.bytes.clone()))
         }
 
-        fn cache_key(&self, file: &FileListing) -> Option<String> {
-            Some(format!("metadata:{}", file.path))
+        async fn open_listing(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
+            self.open_read(&file.path).await
+        }
+
+        fn cache_key(&self, file: &FileListing) -> Option<FileCacheKey> {
+            Some(FileCacheKey::new(format!("metadata:{}", file.path)))
         }
 
         async fn delete(&self, _path: &str) -> VortexResult<()> {
@@ -463,20 +454,24 @@ mod tests {
         let metadata_options = |options: VortexOpenOptions| options.include_metadata();
 
         if default_first {
-            let default = open_file(&fs, &listing, &session, &default_options).await?;
+            let default =
+                open_listed_file(fs.as_ref(), &listing, &session, &default_options).await?;
             assert!(default.metadata_segment("key").is_none());
-            let included = open_file(&fs, &listing, &session, &metadata_options).await?;
+            let included =
+                open_listed_file(fs.as_ref(), &listing, &session, &metadata_options).await?;
             assert_eq!(
                 included.metadata_segment("key").map(ByteBuffer::as_slice),
                 Some(expected.as_slice())
             );
         } else {
-            let included = open_file(&fs, &listing, &session, &metadata_options).await?;
+            let included =
+                open_listed_file(fs.as_ref(), &listing, &session, &metadata_options).await?;
             assert_eq!(
                 included.metadata_segment("key").map(ByteBuffer::as_slice),
                 Some(expected.as_slice())
             );
-            let default = open_file(&fs, &listing, &session, &default_options).await?;
+            let default =
+                open_listed_file(fs.as_ref(), &listing, &session, &default_options).await?;
             assert!(default.metadata_segment("key").is_none());
         }
 
@@ -514,12 +509,12 @@ mod tests {
             reads: Arc::clone(&reads),
         }) as Arc<dyn VortexReadAt>;
         let version = FileVersion::new("version-1");
+        let key = FileCacheKey::new("versioned.vortex");
         let file = open_cached_with_version(
             &session,
-            Some("versioned.vortex"),
             Arc::clone(&source),
             Some(before.len() as u64),
-            Some(&version),
+            Some((&key, &version)),
             &|options| options,
         )
         .await?;
@@ -529,10 +524,9 @@ mod tests {
 
         let file = open_cached_with_version(
             &session,
-            Some("versioned.vortex"),
             source,
             Some(before.len() as u64),
-            Some(&version),
+            Some((&key, &version)),
             &|options| options,
         )
         .await?;
@@ -550,10 +544,9 @@ mod tests {
         let after = ByteBuffer::from(after);
         let file = open_cached_with_version(
             &session,
-            Some("versioned.vortex"),
             Arc::new(after.clone()),
             Some(after.len() as u64),
-            Some(&FileVersion::new("version-2")),
+            Some((&key, &FileVersion::new("version-2"))),
             &|options| options,
         )
         .await?;
@@ -579,25 +572,19 @@ mod tests {
             .await?;
         let source: Arc<dyn VortexReadAt> = Arc::new(ByteBuffer::from(output));
         let version = FileVersion::new("v1");
+        let key = FileCacheKey::new("schema");
         let file = open_cached_with_version(
             &session,
-            Some("schema"),
             Arc::clone(&source),
             None,
-            Some(&version),
+            Some((&key, &version)),
             &|opts| opts.with_dtype(dtype.clone()),
         )
         .await?;
         assert_eq!(file.dtype(), &dtype);
-        let result = open_cached_with_version(
-            &session,
-            Some("schema"),
-            source,
-            None,
-            Some(&version),
-            &|opts| opts,
-        )
-        .await;
+        let result =
+            open_cached_with_version(&session, source, None, Some((&key, &version)), &|opts| opts)
+                .await;
         assert!(
             result
                 .err()
@@ -674,16 +661,20 @@ mod tests {
             }))
         }
 
-        async fn open_read(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
+        async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
             let source: Arc<dyn VortexReadAt> = if self.expose_uri {
                 Arc::new(UriReadAt {
                     bytes: self.bytes.clone(),
-                    uri: Arc::from(file.path.as_str()),
+                    uri: Arc::from(path),
                 })
             } else {
                 Arc::new(self.bytes.clone())
             };
             Ok(source)
+        }
+
+        async fn open_listing(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
+            self.open_read(&file.path).await
         }
 
         async fn delete(&self, _path: &str) -> VortexResult<()> {
@@ -715,8 +706,8 @@ mod tests {
         let second = filesystem();
         let listing = first.head("shared.vortex").await?.expect("listed file");
         let options = |options: VortexOpenOptions| options;
-        let a = open_file(&first, &listing, &session, &options).await?;
-        let b = open_file(&second, &listing, &session, &options).await?;
+        let a = open_listed_file(first.as_ref(), &listing, &session, &options).await?;
+        let b = open_listed_file(second.as_ref(), &listing, &session, &options).await?;
         assert!(Arc::ptr_eq(a.footer().layout(), b.footer().layout()));
         Ok(())
     }
@@ -760,8 +751,8 @@ mod tests {
         };
         let include = |options: VortexOpenOptions| options.include_metadata();
 
-        let file_a = open_file(&fs_a, &listing, &session, &include).await?;
-        let file_b = open_file(&fs_b, &listing, &session, &include).await?;
+        let file_a = open_listed_file(fs_a.as_ref(), &listing, &session, &include).await?;
+        let file_b = open_listed_file(fs_b.as_ref(), &listing, &session, &include).await?;
 
         assert_eq!(
             file_a.metadata_segment("k").map(ByteBuffer::as_slice),
@@ -800,7 +791,7 @@ mod tests {
             version: None,
         };
 
-        let file = open_file(&fs, &listing, &session, &|options| options).await?;
+        let file = open_listed_file(fs.as_ref(), &listing, &session, &|options| options).await?;
         assert_eq!(file.row_count(), 1);
         let source = MultiFileDataSource::new(session)
             .with_glob("anonymous.vortex", Some(fs))
@@ -875,16 +866,20 @@ mod tests {
             }))
         }
 
-        async fn open_read(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
-            let bytes = match file.path.as_str() {
+        async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
+            let bytes = match path {
                 "b.vortex" => self.b.clone(),
                 _ => self.a.clone(),
             };
             Ok(Arc::new(bytes))
         }
 
-        fn cache_key(&self, file: &FileListing) -> Option<String> {
-            Some(format!("two-file:{}", file.path))
+        async fn open_listing(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
+            self.open_read(&file.path).await
+        }
+
+        fn cache_key(&self, file: &FileListing) -> Option<FileCacheKey> {
+            Some(FileCacheKey::new(format!("two-file:{}", file.path)))
         }
 
         async fn delete(&self, _path: &str) -> VortexResult<()> {
@@ -932,8 +927,8 @@ mod tests {
             size: None,
             version: Some(FileVersion::new("b.vortex-v1")),
         };
-        let fa = open_file(&fs, &a_listing, &session, &include).await?;
-        let fb = open_file(&fs, &b_listing, &session, &include).await?;
+        let fa = open_listed_file(fs.as_ref(), &a_listing, &session, &include).await?;
+        let fb = open_listed_file(fs.as_ref(), &b_listing, &session, &include).await?;
 
         assert_eq!(
             fa.metadata_segment("k").map(ByteBuffer::as_slice),

@@ -10,6 +10,7 @@ use vortex_error::VortexResult;
 
 use crate::VortexReadAt;
 use crate::compat::Compat;
+use crate::filesystem::FileCacheKey;
 use crate::filesystem::FileListing;
 use crate::filesystem::FileSystem;
 
@@ -25,12 +26,17 @@ impl<F: FileSystem> FileSystem for Compat<F> {
         Compat::new(self.inner().head(path)).await
     }
 
-    async fn open_read(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
-        let read_at = Compat::new(self.inner().open_read(file)).await?;
+    async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
+        let read_at = Compat::new(self.inner().open_read(path)).await?;
         Ok(Arc::new(Compat::new(read_at)))
     }
 
-    fn cache_key(&self, file: &FileListing) -> Option<String> {
+    async fn open_listing(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
+        let read_at = Compat::new(self.inner().open_listing(file)).await?;
+        Ok(Arc::new(Compat::new(read_at)))
+    }
+
+    fn cache_key(&self, file: &FileListing) -> Option<FileCacheKey> {
         self.inner().cache_key(file)
     }
 

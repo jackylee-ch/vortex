@@ -26,11 +26,10 @@ use vortex::file::Footer;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
 use vortex::file::multi::MultiFileSession;
-use vortex::file::multi::open_cached_with_version;
+use vortex::file::multi::open_listed_file;
 use vortex::file::multi::parse_uri_or_path;
 use vortex::file::v2::FileStatsLayoutReader;
 use vortex::functions::dynamic::DynamicExprUpdates;
-use vortex::io::compat::Compat;
 use vortex::io::filesystem::FileSystem;
 use vortex::io::object_store::ObjectStoreFileSystem;
 use vortex::io::runtime::BlockingRuntime as _;
@@ -98,14 +97,18 @@ async fn open_local_file(url: &Url) -> VortexResult<VortexFile> {
     let path = url
         .to_file_path()
         .map_err(|()| vortex_err!("invalid file url {url}"))?;
-    SESSION.open_options().open_path(path).await
+    SESSION
+        .open_options()
+        .with_footer_cache()
+        .open_path(path)
+        .await
 }
 
 fn resolve_object_store(url: &Url) -> VortexResult<(ObjectStoreFileSystem, String)> {
     let (object_store, path) = REGISTRY.resolve(url)?;
 
     Ok((
-        ObjectStoreFileSystem::new(Arc::new(Compat::new(object_store)), RUNTIME.handle()),
+        ObjectStoreFileSystem::new(object_store, RUNTIME.handle()).with_tokio_compat(),
         path.to_string(),
     ))
 }
@@ -150,16 +153,7 @@ impl OpenFileReader {
                 .head(&fs_path)
                 .await?
                 .ok_or_else(|| vortex_err!("File not found: {path}"))?;
-            let source = fs.open_read(&listing).await?;
-            open_cached_with_version(
-                &SESSION,
-                Some(&path),
-                source,
-                listing.versioned_size(),
-                listing.version.as_ref(),
-                &|options| options,
-            )
-            .await?
+            open_listed_file(&fs, &listing, &SESSION, &|options| options).await?
         };
         let mut scan_file = file.scan_file();
         scan_file.cache.get_or_insert_default();
@@ -547,7 +541,8 @@ pub fn footer_get_cached(bind: &mut BindState, path: &str) -> VortexResult<Optio
         let (fs, fs_path) = resolve_object_store(&url)?;
         RUNTIME.block_on(fs.head(&fs_path))?.and_then(|listing| {
             let version = listing.version.as_ref()?;
-            SESSION.get::<MultiFileSession>().get_footer(path, version)
+            let key = fs.cache_key(&listing)?;
+            SESSION.get::<MultiFileSession>().get_footer(&key, version)
         })
     };
     let Some(footer) = footer else {

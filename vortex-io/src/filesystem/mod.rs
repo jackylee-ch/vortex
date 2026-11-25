@@ -16,14 +16,49 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 
 use crate::VortexReadAt;
+#[cfg(feature = "object_store")]
+use crate::object_store::StoreIdentity;
+
+/// Identifies a file across opens within one cache. Versions are compared separately.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct FileCacheKey {
+    path: Arc<str>,
+    #[cfg(feature = "object_store")]
+    store: Option<StoreIdentity>,
+}
+
+impl FileCacheKey {
+    /// Create a key from a path qualified with its backing storage namespace.
+    pub fn new(qualified_path: impl Into<Arc<str>>) -> Self {
+        Self {
+            path: qualified_path.into(),
+            #[cfg(feature = "object_store")]
+            store: None,
+        }
+    }
+
+    #[cfg(feature = "object_store")]
+    pub(crate) fn in_store(path: &str, store: StoreIdentity) -> Self {
+        Self {
+            path: Arc::from(path),
+            store: Some(store),
+        }
+    }
+
+    /// The path within this key's storage namespace.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
 
 /// An opaque identifier for a particular version of a file's contents.
 ///
 /// The identifier must change whenever the contents change. File size and modification timestamps
 /// alone are not strong enough to establish a version.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileVersion(String);
 
 impl FileVersion {
@@ -101,17 +136,26 @@ pub trait FileSystem: Debug + Send + Sync {
     /// file exists at `path`, and `Err(_)` for any other failure (I/O or permission errors, etc.).
     async fn head(&self, path: &str) -> VortexResult<Option<FileListing>>;
 
+    /// Open the current file at a literal path.
+    async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>>;
+
     /// Open a listed file for reading.
     ///
     /// When `file.version` is present, the returned source must read that version or fail rather
     /// than silently reading a later replacement.
-    async fn open_read(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>>;
+    async fn open_listing(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
+        vortex_ensure!(
+            file.version.is_none(),
+            "This filesystem cannot pin a file version"
+        );
+        self.open_read(&file.path).await
+    }
 
     /// Returns a cache key that uniquely identifies this file within a session.
     ///
     /// The key must include the filesystem's identity, since relative paths can collide across
-    /// filesystems. Returning `None` disables session-level caching for this file.
-    fn cache_key(&self, file: &FileListing) -> Option<String> {
+    /// filesystems. Returning `None` requires readers to validate footer bytes on each open.
+    fn cache_key(&self, file: &FileListing) -> Option<FileCacheKey> {
         let _ = file;
         None
     }

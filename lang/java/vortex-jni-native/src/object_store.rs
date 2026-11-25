@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::any::Any;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -13,28 +12,12 @@ use url::Url;
 use vortex::error::VortexError;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
-use vortex::io::compat::Compat;
 use vortex::io::filesystem::FileSystemRef;
 use vortex::io::object_store::ObjectStoreFileSystem;
 use vortex::io::session::RuntimeSessionExt;
-use vortex::session::SessionExt;
-use vortex::session::SessionVar;
 use vortex::session::VortexSession;
 use vortex::utils::aliases::hash_map::HashMap;
 use vortex_cloud::Registry;
-
-#[derive(Clone, Debug, Default)]
-struct NativeFileSystems(Arc<Mutex<HashMap<usize, FileSystemRef>>>);
-
-impl SessionVar for NativeFileSystems {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
 
 /// Resolve `url` to a filesystem plus the path of the URL *within* it — not every scheme mounts
 /// its store at the URL authority, so callers must key their reads by the returned path.
@@ -44,18 +27,8 @@ pub(crate) fn object_store_fs(
     session: &VortexSession,
 ) -> VortexResult<(FileSystemRef, String)> {
     let (object_store, path) = make_object_store(url, properties)?;
-    // Each cached filesystem owns its store, so the allocation address cannot be reused
-    // while the corresponding footer namespace is reachable through this map.
-    let store_id = Arc::as_ptr(&object_store).cast::<()>().addr();
-    let filesystems = session.get::<NativeFileSystems>();
-    let mut by_store = filesystems.0.lock();
-    let fs = by_store.entry(store_id).or_insert_with(|| {
-        Arc::new(ObjectStoreFileSystem::new(
-            Arc::new(Compat::new(object_store)),
-            session.handle(),
-        ))
-    });
-    Ok((Arc::clone(fs), path.to_string()))
+    let fs = ObjectStoreFileSystem::new(object_store, session.handle()).with_tokio_compat();
+    Ok((Arc::new(fs), path.to_string()))
 }
 
 /// Registries keyed by the caller's properties: a store built with one caller's credentials
@@ -143,6 +116,7 @@ mod tests {
     use std::fmt::Write;
 
     use vortex::error::vortex_err;
+    use vortex::io::filesystem::FileCacheKey;
     use vortex::io::filesystem::FileListing;
 
     use super::*;
@@ -155,7 +129,7 @@ mod tests {
         session: &VortexSession,
         url: &Url,
         properties: &HashMap<String, String>,
-    ) -> VortexResult<String> {
+    ) -> VortexResult<FileCacheKey> {
         let (fs, path) = object_store_fs(url, properties, session)?;
         fs.cache_key(&FileListing {
             path,

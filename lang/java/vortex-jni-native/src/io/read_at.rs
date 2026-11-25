@@ -22,7 +22,6 @@ use vortex::buffer::Alignment;
 use vortex::buffer::ByteBufferMut;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
-use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::io::CoalesceConfig;
 use vortex::io::VortexReadAt;
@@ -345,15 +344,11 @@ impl FileSystem for JavaFileSystem {
         }))
     }
 
-    async fn open_read(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
-        vortex_ensure!(
-            file.version.is_none(),
-            "JavaFileSystem does not provide file versions"
-        );
+    async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
         let entry = self
             .files
-            .get(&file.path)
-            .ok_or_else(|| vortex_err!("no Java readable registered for path '{}'", file.path))?;
+            .get(path)
+            .ok_or_else(|| vortex_err!("no Java readable registered for path '{path}'"))?;
         Ok(Arc::new(JavaReadable::new(
             self.vm.clone(),
             Arc::clone(&entry.readable),

@@ -103,8 +103,7 @@ public final class NativeFiles {
      *
      * <p>The readable must stay open for the duration of the call; native code never closes it.
      *
-     * <p>{@link NativeReadable#name()} keys the file in the session's footer cache, exactly as it does when the
-     * readable is scanned.
+     * <p>Each open reads the footer from the supplied readable.
      */
     public static long[] splits(Session session, NativeReadable readable) {
         return splitsFromReadable(session, readable, null);

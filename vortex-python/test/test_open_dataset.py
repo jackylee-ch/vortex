@@ -70,6 +70,14 @@ def test_sources_are_read_in_the_order_given(root: Path):
     assert ds.to_table() == expected("c.vortex", "a.vortex")
 
 
+def test_lazy_open_reads_the_replacement_at_an_unversioned_path(root: Path):
+    dataset = vx.open_dataset(root / "data")
+    replacement = table(range(100, 180))
+    vx.io.write(replacement, str(root / "data" / "c.vortex"))
+
+    assert dataset.to_table() == pa.concat_tables([expected("a.vortex", "b/b.vortex"), replacement])
+
+
 @pytest.mark.parametrize(
     ("source", "names"),
     [
