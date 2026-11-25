@@ -3,6 +3,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -53,7 +54,32 @@ pub struct ObjectStoreReadAt {
 
 enum ReadRevision {
     Version(PinnedVersion),
-    Observed { size: u64, e_tag: Option<String> },
+    Observed(OnceLock<ObservedObject>),
+}
+
+struct ObservedObject {
+    size: u64,
+    e_tag: Option<String>,
+}
+
+// A deferred listing describes an earlier lookup. Anchor this reader to its first
+// storage response, whether it is a size lookup or a range with a caller-supplied size.
+fn observe_object(state: &OnceLock<ObservedObject>, meta: &ObjectMeta) -> VortexResult<()> {
+    let seen = state.get_or_init(|| ObservedObject {
+        size: meta.size,
+        e_tag: meta.e_tag.clone(),
+    });
+    vortex_ensure!(
+        seen.size == meta.size
+            && seen
+                .e_tag
+                .as_ref()
+                .zip(meta.e_tag.as_ref())
+                .is_none_or(|(before, after)| before == after),
+        "Object {} changed while reading",
+        meta.location
+    );
+    Ok(())
 }
 
 struct PinnedVersion {
@@ -74,7 +100,7 @@ impl ReadRevision {
     fn version(&self) -> Option<&PinnedVersion> {
         match self {
             Self::Version(version) => Some(version),
-            Self::Observed { .. } => None,
+            Self::Observed(_) => None,
         }
     }
 }
@@ -111,23 +137,29 @@ impl ObjectStoreReadAt {
         }
     }
 
-    pub(crate) fn with_listing_metadata(mut self, listing: &FileListing) -> Self {
-        self.revision = listing
-            .version
+    pub(super) fn with_listing_metadata(
+        mut self,
+        listing: &FileListing,
+        current: Option<ObjectMeta>,
+    ) -> Self {
+        self.known_size = current
             .as_ref()
-            .map(|version| Arc::new(ReadRevision::Version(PinnedVersion::new(version.as_str()))));
-        self.known_size = listing.versioned_size();
-        self
-    }
-
-    pub(super) fn with_current_metadata(mut self, meta: ObjectMeta) -> Self {
-        self.known_size = Some(meta.size);
-        if self.revision.is_none() {
-            self.revision = Some(Arc::new(ReadRevision::Observed {
-                size: meta.size,
-                e_tag: meta.e_tag,
-            }));
-        }
+            .map(|meta| meta.size)
+            .or_else(|| listing.versioned_size());
+        let revision = match &listing.version {
+            Some(version) => ReadRevision::Version(PinnedVersion::new(version.as_str())),
+            None => ReadRevision::Observed(
+                current
+                    .map(|meta| {
+                        OnceLock::from(ObservedObject {
+                            size: meta.size,
+                            e_tag: meta.e_tag,
+                        })
+                    })
+                    .unwrap_or_default(),
+            ),
+        };
+        self.revision = Some(Arc::new(revision));
         self
     }
 
@@ -220,16 +252,9 @@ async fn read_object_store_range(
     )
     .await?;
 
-    if let Some(ReadRevision::Observed { size, e_tag }) = revision.as_deref() {
+    if let Some(ReadRevision::Observed(state)) = revision.as_deref() {
         // An absolute range can still return the old footer from inside a growing object.
-        vortex_ensure!(
-            response.meta.size == *size
-                && e_tag
-                    .as_ref()
-                    .zip(response.meta.e_tag.as_ref())
-                    .is_none_or(|(before, after)| before == after),
-            "Object {path} changed while reading"
-        );
+        observe_object(state, &response.meta)?;
         vortex_ensure!(
             response.range == range,
             "Object {path} returned range {:?}, expected {range:?}",
@@ -294,7 +319,11 @@ impl VortexReadAt for ObjectStoreReadAt {
     }
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
-        if let Some(size) = self.known_size {
+        let observed = match self.revision.as_deref() {
+            Some(ReadRevision::Observed(state)) => state.get().map(|seen| seen.size),
+            _ => None,
+        };
+        if let Some(size) = self.known_size.or(observed) {
             return async move { Ok(size) }.boxed();
         }
         let store = Arc::clone(&self.store);
@@ -310,6 +339,9 @@ impl VortexReadAt for ObjectStoreReadAt {
                 revision.as_deref().and_then(ReadRevision::version),
             )
             .await?;
+            if let Some(ReadRevision::Observed(state)) = revision.as_deref() {
+                observe_object(state, &result.meta)?;
+            }
             Ok(result.meta.size)
         }
         .boxed()

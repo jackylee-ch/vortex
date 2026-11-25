@@ -87,8 +87,7 @@ impl ObjectStoreFileSystem {
         let meta = self.store.head(&path).await?;
         let listing = listing_from_meta(&meta);
         let reader = ObjectStoreReadAt::new(Arc::clone(&self.store), path, self.handle.clone())
-            .with_listing_metadata(&listing)
-            .with_current_metadata(meta);
+            .with_listing_metadata(&listing, Some(meta));
         Ok((listing, reader))
     }
 
@@ -159,7 +158,7 @@ impl FileSystem for ObjectStoreFileSystem {
                 object_path_from_literal(&file.path),
                 self.handle.clone(),
             )
-            .with_listing_metadata(file),
+            .with_listing_metadata(file, None),
         ))
     }
 
@@ -233,14 +232,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_open_rejects_a_range_from_a_replaced_object() -> VortexResult<()> {
+    #[rstest]
+    #[case::direct(false, true)]
+    #[case::listed_size(true, true)]
+    #[case::listed_range(true, false)]
+    async fn open_rejects_a_range_from_a_replaced_object(
+        #[case] listed: bool,
+        #[case] read_size: bool,
+    ) -> VortexResult<()> {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let path = object_path_from_literal("changed");
         let fs =
             ObjectStoreFileSystem::new(Arc::clone(&store), Handle::find().expect("tokio runtime"));
         for replacement in [b"old+new".as_slice(), b"new".as_slice()] {
             store.put(&path, b"old".as_slice().into()).await?;
-            let (_, reader) = fs.open_current("changed").await?;
+            let reader: Arc<dyn VortexReadAt> = if listed {
+                let listing = fs.head("changed").await?.expect("file exists");
+                fs.open_listing(&listing).await?
+            } else {
+                Arc::new(fs.open_current("changed").await?.1)
+            };
+            if read_size {
+                assert_eq!(reader.size().await?, 3);
+            } else {
+                let prefix = reader.read_at(0, 1, Alignment::none()).await?;
+                assert_eq!(prefix.to_host().await.as_slice(), b"o");
+            }
             store.put(&path, replacement.into()).await?;
             assert_eq!(reader.size().await?, 3);
             let error = reader.read_at(0, 3, Alignment::none()).await.unwrap_err();
