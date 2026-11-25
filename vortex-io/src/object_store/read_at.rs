@@ -3,6 +3,8 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
 use futures::SinkExt;
@@ -50,12 +52,26 @@ pub struct ObjectStoreReadAt {
 }
 
 enum ReadRevision {
-    Version(String),
+    Version(PinnedVersion),
     Observed { size: u64, e_tag: Option<String> },
 }
 
+struct PinnedVersion {
+    id: String,
+    historical: AtomicBool,
+}
+
+impl PinnedVersion {
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            historical: AtomicBool::new(false),
+        }
+    }
+}
+
 impl ReadRevision {
-    fn version(&self) -> Option<&str> {
+    fn version(&self) -> Option<&PinnedVersion> {
         match self {
             Self::Version(version) => Some(version),
             Self::Observed { .. } => None,
@@ -99,7 +115,7 @@ impl ObjectStoreReadAt {
         self.revision = listing
             .version
             .as_ref()
-            .map(|version| Arc::new(ReadRevision::Version(version.as_str().to_owned())));
+            .map(|version| Arc::new(ReadRevision::Version(PinnedVersion::new(version.as_str()))));
         self.known_size = listing.versioned_size();
         self
     }
@@ -130,27 +146,50 @@ impl ObjectStoreReadAt {
 
 async fn get_listed_version<Fut: Future<Output = object_store::Result<GetResult>> + Send>(
     get: impl Fn(GetOptions) -> Fut,
-    mut options: GetOptions,
-    version: Option<&str>,
+    options: GetOptions,
+    version: Option<&PinnedVersion>,
 ) -> VortexResult<GetResult> {
     let Some(version) = version else {
         return Ok(get(options).await?);
     };
-    // S3 grants access to current and historical versions separately. Verify the current
-    // response before consuming its body, then request the listed version if necessary.
+    let read_historical = || {
+        let mut options = options.clone();
+        options.version = Some(version.id.clone());
+        let result = get(options);
+        async move {
+            let response = result.await?;
+            vortex_ensure!(
+                response.meta.version.as_deref() == Some(version.id.as_str()),
+                "Object store did not return the requested version of {}",
+                response.meta.location
+            );
+            Ok(response)
+        }
+    };
+    // S3 grants current and versioned GETs separately. Once a range needs a historical
+    // GET, use it first for this reader. Only the response version establishes identity.
+    let historical_error = if version.historical.load(Ordering::Relaxed) {
+        match read_historical().await {
+            Ok(response) => return Ok(response),
+            Err(error) => Some(error),
+        }
+    } else {
+        None
+    };
     if let Ok(current) = get(options.clone()).await
-        && current.meta.version.as_deref() == Some(version)
+        && current.meta.version.as_deref() == Some(version.id.as_str())
     {
+        if historical_error.is_some() {
+            version.historical.store(false, Ordering::Relaxed);
+        }
         return Ok(current);
     }
-    options.version = Some(version.to_owned());
-    let historical = get(options).await?;
-    vortex_ensure!(
-        historical.meta.version.as_deref() == Some(version),
-        "Object store did not return the requested version of {}",
-        historical.meta.location
-    );
-    Ok(historical)
+    if let Some(error) = historical_error {
+        return Err(error);
+    }
+    let response = read_historical().await?;
+    version.historical.store(true, Ordering::Relaxed);
+    Ok(response)
 }
 
 async fn read_object_store_range(
@@ -370,13 +409,21 @@ mod tests {
     const TEST_DATA: &[u8] = b"object store test data";
 
     #[rstest::rstest]
-    #[case(Some("v1"), None, None)]
-    #[case(Some("v2"), None, Some("historical read denied"))]
-    #[case(Some("v2"), Some("v1"), None)]
-    #[case(None, Some("v1"), None)]
-    #[case(Some("v2"), Some("v2"), Some("did not return the requested version"))]
+    #[case(false, Some("v1"), None, None)]
+    #[case(false, Some("v2"), None, Some("historical read denied"))]
+    #[case(false, Some("v2"), Some("v1"), None)]
+    #[case(false, None, Some("v1"), None)]
+    #[case(
+        false,
+        Some("v2"),
+        Some("v2"),
+        Some("did not return the requested version")
+    )]
+    #[case(true, Some("v1"), None, None)]
+    #[case(true, Some("v2"), None, Some("historical read denied"))]
     #[tokio::test]
     async fn reads_only_the_listed_version(
+        #[case] previously_historical: bool,
         #[case] current_version: Option<&str>,
         #[case] historical_version: Option<&str>,
         #[case] expected_error: Option<&str>,
@@ -386,14 +433,18 @@ mod tests {
         store.put(&path, PutPayload::from_static(b"oldnew")).await?;
         let store = &store;
         let path = &path;
+        let current_requests = &AtomicUsize::new(0);
+        let versioned_requests = &AtomicUsize::new(0);
         let read = |mut options: GetOptions| async move {
             let version = if let Some(version) = options.version.take() {
+                versioned_requests.fetch_add(1, Ordering::Relaxed);
                 assert_eq!(version, "v1");
                 historical_version.ok_or_else(|| object_store::Error::PermissionDenied {
                     path: path.to_string(),
                     source: "historical read denied".into(),
                 })?
             } else {
+                current_requests.fetch_add(1, Ordering::Relaxed);
                 current_version.ok_or_else(|| object_store::Error::NotFound {
                     path: path.to_string(),
                     source: "current object was removed".into(),
@@ -404,7 +455,10 @@ mod tests {
             result.meta.version = Some(version.to_owned());
             Ok(result)
         };
-        let result = get_listed_version(read, GetOptions::default(), Some("v1")).await;
+        let pin = PinnedVersion::new("v1");
+        pin.historical
+            .store(previously_historical, Ordering::Relaxed);
+        let result = get_listed_version(read, GetOptions::default(), Some(&pin)).await;
         match expected_error {
             Some(message) => assert!(
                 result
@@ -412,7 +466,24 @@ mod tests {
                     .to_string()
                     .contains(message)
             ),
-            None => assert_eq!(result?.bytes().await?.as_ref(), b"old"),
+            None => {
+                assert_eq!(result?.bytes().await?.as_ref(), b"old");
+                let again = get_listed_version(read, GetOptions::default(), Some(&pin)).await?;
+                assert_eq!(again.bytes().await?.as_ref(), b"old");
+                assert_eq!(
+                    current_requests.load(Ordering::Relaxed),
+                    if current_version == Some("v1") { 2 } else { 1 }
+                );
+                let expected_versioned = if current_version == Some("v1") {
+                    usize::from(previously_historical)
+                } else {
+                    2
+                };
+                assert_eq!(
+                    versioned_requests.load(Ordering::Relaxed),
+                    expected_versioned
+                );
+            }
         }
         Ok(())
     }
