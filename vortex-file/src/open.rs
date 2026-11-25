@@ -12,6 +12,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_io::VortexReadAt;
 use vortex_io::session::RuntimeSessionExt;
@@ -35,13 +36,14 @@ use crate::EOF_SIZE;
 use crate::MAX_POSTSCRIPT_SIZE;
 use crate::VortexFile;
 use crate::footer::Footer;
+use crate::multi::FooterHint;
 use crate::multi::MultiFileSession;
 use crate::segments::BufferSegmentSource;
 use crate::segments::FileSegmentSource;
 use crate::segments::InitialReadSegmentCache;
 use crate::segments::RequestMetrics;
 
-const INITIAL_READ_SIZE: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
+pub(crate) const INITIAL_READ_SIZE: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
 
 struct FooterRead {
     footer: Footer,
@@ -276,7 +278,7 @@ impl VortexOpenOptions {
 
         let footer = match opts.footer.take() {
             Some(footer) => footer,
-            None => block_on(opts.read_footer(&buffer))?.footer,
+            None => block_on(opts.read_footer(&buffer, None))?.footer,
         };
         let size = buffer.len() as u64;
         footer.validate_file_size(size)?;
@@ -301,6 +303,14 @@ impl VortexOpenOptions {
     ///
     /// This is the common path for files, object stores, and custom random-access sources.
     pub async fn open_read<R: VortexReadAt + Clone>(self, reader: R) -> VortexResult<VortexFile> {
+        self.open_read_with_key(reader, None).await
+    }
+
+    pub(crate) async fn open_read_with_key<R: VortexReadAt + Clone>(
+        self,
+        reader: R,
+        key: Option<&str>,
+    ) -> VortexResult<VortexFile> {
         let segment_cache = self
             .segment_cache
             .clone()
@@ -325,7 +335,7 @@ impl VortexOpenOptions {
                 initial_segments: HashMap::default(),
             }
         } else {
-            self.read_footer(&reader).await?
+            self.read_footer(&reader, key).await?
         };
 
         // With a segment cache, also store the segments that the footer read covered, so that a
@@ -377,16 +387,32 @@ impl VortexOpenOptions {
         })
     }
 
-    async fn read_footer(&self, read: &dyn VortexReadAt) -> VortexResult<FooterRead> {
+    async fn read_footer(
+        &self,
+        read: &dyn VortexReadAt,
+        key: Option<&str>,
+    ) -> VortexResult<FooterRead> {
         // Fetch the file size and perform the initial read.
         let file_size = match self.file_size {
             None => read.size().await?,
             Some(file_size) => file_size,
         };
-        let mut initial_read_size = self
-            .initial_read_size
-            // Make sure we read enough to cover the postscript
-            .max(MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE);
+        let minimum = self.initial_read_size.max(INITIAL_READ_SIZE);
+        let cache = (self.cache_footer && self.dtype.is_none() && !cfg!(target_arch = "wasm32"))
+            .then(|| self.session.get::<MultiFileSession>());
+        let path = if cache.is_some() && file_size > minimum as u64 {
+            key.or_else(|| read.uri().map(AsRef::as_ref))
+        } else {
+            None
+        };
+        let candidate = cache
+            .as_deref()
+            .zip(path)
+            .and_then(|(cache, path)| cache.wide_footer(path));
+        let proof = candidate
+            .as_ref()
+            .and_then(|(entry, _)| entry.proof(file_size));
+        let mut initial_read_size = minimum.max(proof.map_or(0, ByteBuffer::len));
         if let Ok(file_size) = usize::try_from(file_size) {
             initial_read_size = initial_read_size.min(file_size);
         }
@@ -398,14 +424,34 @@ impl VortexOpenOptions {
             .try_into_host()?
             .await?;
 
+        vortex_ensure_eq!(
+            initial_read.len(),
+            initial_read_size,
+            "Incorrect footer read length"
+        );
+        if let Some((current, previous)) = &candidate {
+            if proof.is_some_and(|proof| initial_read.as_slice().ends_with(proof.as_slice())) {
+                return Self::finish_footer_read(current.footer.clone(), file_size, &initial_read);
+            }
+            if let Some(previous) = previous.upgrade()
+                && previous
+                    .proof(file_size)
+                    .is_some_and(|proof| initial_read.as_slice() == proof.as_slice())
+            {
+                return Self::finish_footer_read(previous.footer.clone(), file_size, &initial_read);
+            }
+        }
+        let hint = path.map(|path| FooterHint {
+            path,
+            initial_read_size: minimum,
+            replacing: candidate.is_some(),
+        });
         let mut deserializer = Footer::deserializer(initial_read, self.session.clone())
             .with_size(file_size)
             .with_some_dtype(self.dtype.clone());
 
-        let cache = (self.cache_footer && self.dtype.is_none() && !cfg!(target_arch = "wasm32"))
-            .then(|| self.session.get::<MultiFileSession>());
         let footer = loop {
-            match deserializer.deserialize_with_cache(cache.as_deref())? {
+            match deserializer.deserialize_with_cache(cache.as_deref(), hint)? {
                 DeserializeStep::NeedMoreData { offset, len } => {
                     let more_data = read
                         .read_at(offset, len, Alignment::none())
@@ -418,7 +464,14 @@ impl VortexOpenOptions {
                 DeserializeStep::Done(footer) => break Ok::<_, VortexError>(footer),
             }
         }?;
+        Self::finish_footer_read(footer, file_size, deserializer.buffer())
+    }
 
+    fn finish_footer_read(
+        footer: Footer,
+        file_size: u64,
+        initial_read: &ByteBuffer,
+    ) -> VortexResult<FooterRead> {
         // Segment specs describe the data file, not necessarily the byte stream used to
         // deserialize a standalone cached footer. Validate them here, where we know this is the
         // size of the actual data source (see issue #8819).
@@ -426,9 +479,9 @@ impl VortexOpenOptions {
 
         // If the initial read happened to cover any segments, then we can populate the
         // segment cache
-        let initial_offset = file_size - (deserializer.buffer().len() as u64);
+        let initial_offset = file_size - (initial_read.len() as u64);
         let initial_segments =
-            Self::collect_initial_segments(initial_offset, deserializer.buffer(), &footer)?;
+            Self::collect_initial_segments(initial_offset, initial_read, &footer)?;
 
         Ok(FooterRead {
             footer,
@@ -856,7 +909,7 @@ mod tests {
             .await?;
         let footer = session
             .open_options()
-            .read_footer(&ByteBuffer::from(buf))
+            .read_footer(&ByteBuffer::from(buf), None)
             .await?
             .footer;
 

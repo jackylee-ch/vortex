@@ -25,6 +25,7 @@ use crate::footer::FileStatistics;
 use crate::footer::SegmentSpec;
 use crate::footer::postscript::Postscript;
 use crate::footer::postscript::PostscriptSegment;
+use crate::multi::FooterHint;
 use crate::multi::MultiFileSession;
 
 /// Deserialize a footer from the end of a Vortex file or created from a
@@ -106,12 +107,13 @@ impl FooterDeserializer {
     ///
     /// Returns the next missing input requirement or the finished [`Footer`].
     pub fn deserialize(&mut self) -> VortexResult<DeserializeStep> {
-        self.deserialize_with_cache(None)
+        self.deserialize_with_cache(None, None)
     }
 
     pub(crate) fn deserialize_with_cache(
         &mut self,
         cache: Option<&MultiFileSession>,
+        hint: Option<FooterHint<'_>>,
     ) -> VortexResult<DeserializeStep> {
         let (postscript, trailer_len) = if let Some(postscript) = &self.postscript {
             postscript
@@ -178,7 +180,7 @@ impl FooterDeserializer {
             && self.dtype.is_none()
         {
             let start = usize::try_from(footer_offset - initial_offset)?;
-            cache.decode(file_size, self.buffer.slice(start..), decode)?
+            cache.decode(file_size, self.buffer.slice(start..), hint, decode)?
         } else {
             decode()?
         };

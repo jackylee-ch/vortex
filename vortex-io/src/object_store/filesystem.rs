@@ -80,6 +80,18 @@ impl ObjectStoreFileSystem {
         self
     }
 
+    /// Open a literal key and get the metadata for this read in one HEAD. Each subsequent
+    /// range checks the observed size and, when available, the ETag or immutable version.
+    pub async fn open_current(&self, path: &str) -> VortexResult<(FileListing, ObjectStoreReadAt)> {
+        let path = object_path_from_literal(path);
+        let meta = self.store.head(&path).await?;
+        let listing = listing_from_meta(&meta);
+        let reader = ObjectStoreReadAt::new(self.store.clone(), path, self.handle.clone())
+            .with_listing_metadata(&listing)
+            .with_current_metadata(meta);
+        Ok((listing, reader))
+    }
+
     /// Create a new filesystem backed by a local file system object store and the given runtime
     /// handle.
     #[deprecated = "use StdFileSystem::new"]
@@ -171,6 +183,7 @@ mod tests {
     use object_store::local::LocalFileSystem;
     use object_store::memory::InMemory;
     use rstest::rstest;
+    use vortex_buffer::Alignment;
 
     use super::*;
     use crate::filesystem::FileSystem;
@@ -216,6 +229,31 @@ mod tests {
             ..meta
         });
         assert_eq!(suspended.version, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_open_rejects_a_range_from_a_replaced_object() -> VortexResult<()> {
+        let store = Arc::new(InMemory::new());
+        let path = object_path_from_literal("changed");
+        let fs = ObjectStoreFileSystem::new(store.clone(), Handle::find().expect("tokio runtime"));
+        for replacement in [b"old+new".as_slice(), b"new".as_slice()] {
+            store.put(&path, b"old".as_slice().into()).await?;
+            let (_, reader) = fs.open_current("changed").await?;
+            store.put(&path, replacement.into()).await?;
+            assert_eq!(reader.size().await?, 3);
+            let error = reader.read_at(0, 3, Alignment::none()).await.unwrap_err();
+            assert!(
+                error.to_string().contains("changed while reading"),
+                "{error}"
+            );
+            let (_, fresh) = fs.open_current("changed").await?;
+            assert_eq!(fresh.size().await?, replacement.len() as u64);
+            let data = fresh
+                .read_at(0, replacement.len(), Alignment::none())
+                .await?;
+            assert_eq!(data.to_host().await.as_slice(), replacement);
+        }
         Ok(())
     }
 

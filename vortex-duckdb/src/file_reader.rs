@@ -26,7 +26,7 @@ use vortex::file::Footer;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
 use vortex::file::multi::MultiFileSession;
-use vortex::file::multi::open_listed_file;
+use vortex::file::multi::open_current_object;
 use vortex::file::multi::parse_uri_or_path;
 use vortex::file::v2::FileStatsLayoutReader;
 use vortex::functions::dynamic::DynamicExprUpdates;
@@ -88,9 +88,9 @@ use crate::table_function::convert_result;
 // `reader_get_progress_in_file` is called during `reader_scan` calls from a
 // separate thread.
 
-// Only revisit previously opened local paths during optimization. A cold glob must not open
-// every file on the planning thread. A hit is a hint to read the file, never a source of stats.
-static OPENED_LOCAL_PATHS: LazyLock<Cache<String, ()>> = LazyLock::new(|| Cache::new(16_384));
+// A cold glob must not open every file on the planning thread. Probe previously opened local
+// paths and objects known to have versioned footers. A hint never supplies statistics itself.
+static PLANNING_PATHS: LazyLock<Cache<String, ()>> = LazyLock::new(|| Cache::new(16_384));
 const PLANNING_STATS_BUDGET: usize = 100 * 1024 * 1024;
 
 async fn open_local_file(url: &Url) -> VortexResult<VortexFile> {
@@ -145,15 +145,15 @@ impl OpenFileReader {
         let url = parse_uri_or_path(&path)?;
         let file = if url.scheme() == "file" {
             let file = open_local_file(&url).await?;
-            OPENED_LOCAL_PATHS.insert(path.clone(), ());
+            PLANNING_PATHS.insert(path.clone(), ());
             file
         } else {
             let (fs, fs_path) = resolve_object_store(&url)?;
-            let listing = fs
-                .head(&fs_path)
-                .await?
-                .ok_or_else(|| vortex_err!("File not found: {path}"))?;
-            open_listed_file(&fs, &listing, &SESSION, &|options| options).await?
+            let (file, observed) = open_current_object(&fs, &fs_path, &SESSION).await?;
+            if observed.version.is_some() {
+                PLANNING_PATHS.insert(path.clone(), ());
+            }
+            file
         };
         let mut scan_file = file.scan_file();
         scan_file.cache.get_or_insert_default();
@@ -530,13 +530,13 @@ pub fn footer_get_cached(bind: &mut BindState, path: &str) -> VortexResult<Optio
     if let Some(stats) = bind.planning_stats.get(path) {
         return Ok(Some(stats.clone()));
     }
+    if !PLANNING_PATHS.contains_key(path) {
+        bind.no_footer_caches = true;
+        return Ok(None);
+    }
     let url = parse_uri_or_path(path)?;
     let footer = if url.scheme() == "file" {
-        if OPENED_LOCAL_PATHS.contains_key(path) {
-            Some(RUNTIME.block_on(open_local_file(&url))?.footer().clone())
-        } else {
-            None
-        }
+        Some(RUNTIME.block_on(open_local_file(&url))?.footer().clone())
     } else {
         let (fs, fs_path) = resolve_object_store(&url)?;
         RUNTIME.block_on(fs.head(&fs_path))?.and_then(|listing| {

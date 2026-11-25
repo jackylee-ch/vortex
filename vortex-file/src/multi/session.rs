@@ -6,7 +6,13 @@
 use std::any::Any;
 use std::fmt;
 use std::fmt::Debug;
+use std::hash::BuildHasher;
+use std::hash::RandomState;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::Weak;
 
+use parking_lot::RwLock;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_io::filesystem::FileCacheKey;
@@ -16,8 +22,86 @@ use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
 
 use crate::footer::Footer;
+use crate::open::INITIAL_READ_SIZE;
 
 const FOOTER_CACHE_KIB: u64 = 100 * 1024;
+const HINT_CACHE_KIB: u64 = 1024;
+// Bound speculative I/O if a file is replaced with a shorter encoded footer.
+const MAX_HINT_BYTES: usize = 256 * 1024;
+
+// An index miss or collision only changes the first read length. Avoid a second weighted
+// cache and allocating path strings on a scan through previously unseen files.
+#[derive(Default)]
+struct HintSlot {
+    fingerprint: u64,
+    current: Weak<CachedFooter>,
+    previous: Weak<CachedFooter>,
+}
+
+struct WideFooters {
+    hash: RandomState,
+    slots: Box<[RwLock<HintSlot>]>,
+}
+
+impl Default for WideFooters {
+    fn default() -> Self {
+        Self {
+            hash: RandomState::new(),
+            slots: (0..1024).map(|_| RwLock::default()).collect(),
+        }
+    }
+}
+
+impl WideFooters {
+    fn slot(&self, path: &str) -> (u64, &RwLock<HintSlot>) {
+        let hash = self.hash.hash_one(path);
+        (hash, &self.slots[(hash as usize) % self.slots.len()])
+    }
+
+    fn remember(&self, path: &str, cached: &Arc<CachedFooter>) {
+        let (hash, slot) = self.slot(path);
+        let mut slot = slot.write();
+        let next = Arc::downgrade(cached);
+        if slot.fingerprint == hash && slot.current.ptr_eq(&next) {
+            return;
+        }
+        slot.previous = if slot.fingerprint == hash {
+            std::mem::take(&mut slot.current)
+        } else {
+            Weak::new()
+        };
+        slot.fingerprint = hash;
+        slot.current = next;
+    }
+
+    fn forget(&self, path: &str) {
+        let (hash, slot) = self.slot(path);
+        let mut slot = slot.write();
+        if slot.fingerprint == hash {
+            *slot = HintSlot::default();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FooterHint<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) initial_read_size: usize,
+    pub(crate) replacing: bool,
+}
+
+pub(crate) struct CachedFooter {
+    pub(crate) footer: Footer,
+    proof: Option<(u64, ByteBuffer)>,
+}
+
+impl CachedFooter {
+    pub(crate) fn proof(&self, file_size: u64) -> Option<&ByteBuffer> {
+        self.proof
+            .as_ref()
+            .and_then(|(size, bytes)| (*size == file_size).then_some(bytes))
+    }
+}
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum FooterKey {
@@ -40,15 +124,17 @@ fn footer_weight_kib(bytes: usize) -> u32 {
 /// also reuses decoded footers when the file must be read to establish its identity.
 #[derive(Clone)]
 pub struct MultiFileSession {
-    footer_cache: moka::sync::Cache<FooterKey, Footer>,
+    footer_cache: moka::sync::Cache<FooterKey, Arc<CachedFooter>>,
+    // Names select a read length. Only exact equality with the current bytes proves a hit.
+    wide_footers: Arc<OnceLock<WideFooters>>,
 }
 
 impl Default for MultiFileSession {
     fn default() -> Self {
         Self {
             footer_cache: moka::sync::Cache::builder()
-                .max_capacity(FOOTER_CACHE_KIB)
-                .weigher(|key: &FooterKey, footer: &Footer| {
+                .max_capacity(FOOTER_CACHE_KIB - HINT_CACHE_KIB)
+                .weigher(|key: &FooterKey, cached: &Arc<CachedFooter>| {
                     let key_bytes = match key {
                         FooterKey::Version(key, version) => {
                             key.path().len() + version.as_str().len()
@@ -56,13 +142,15 @@ impl Default for MultiFileSession {
                         FooterKey::Encoded { bytes, .. } => bytes.len(),
                     };
                     footer_weight_kib(
-                        footer
+                        cached
+                            .footer
                             .approx_byte_size()
                             .unwrap_or(10 * 1024)
                             .saturating_add(key_bytes),
                     )
                 })
                 .build(),
+            wide_footers: Arc::default(),
         }
     }
 }
@@ -80,37 +168,81 @@ impl MultiFileSession {
     pub fn get_footer(&self, path: &FileCacheKey, version: &FileVersion) -> Option<Footer> {
         self.footer_cache
             .get(&FooterKey::Version(path.to_owned(), version.clone()))
+            .map(|cached| cached.footer.clone())
     }
 
     /// Store a footer under the given file path and version.
     pub(crate) fn put_footer(&self, path: &FileCacheKey, footer: Footer, version: &FileVersion) {
-        self.footer_cache
-            .insert(FooterKey::Version(path.to_owned(), version.clone()), footer);
+        self.footer_cache.insert(
+            FooterKey::Version(path.to_owned(), version.clone()),
+            Arc::new(CachedFooter {
+                footer,
+                proof: None,
+            }),
+        );
+    }
+
+    pub(crate) fn wide_footer(
+        &self,
+        path: &str,
+    ) -> Option<(Arc<CachedFooter>, Weak<CachedFooter>)> {
+        let (hash, slot) = self.wide_footers.get()?.slot(path);
+        let slot = slot.read();
+        if slot.fingerprint != hash {
+            return None;
+        }
+        Some((slot.current.upgrade()?, slot.previous.clone()))
     }
 
     pub(crate) fn decode(
         &self,
         file_size: u64,
         bytes: ByteBuffer,
+        hint: Option<FooterHint<'_>>,
         decode: impl FnOnce() -> VortexResult<Footer>,
     ) -> VortexResult<Footer> {
         // The key alone exceeds the entire budget. Avoid hashing or copying it.
-        if u64::from(footer_weight_kib(bytes.len())) >= FOOTER_CACHE_KIB {
+        if u64::from(footer_weight_kib(bytes.len())) >= FOOTER_CACHE_KIB - HINT_CACHE_KIB {
+            if let Some(hint) = hint.filter(|hint| hint.replacing)
+                && let Some(index) = self.wide_footers.get()
+            {
+                index.forget(hint.path);
+            }
             return decode();
         }
         let probe = FooterKey::Encoded {
             file_size,
             bytes: bytes.clone(),
         };
-        if let Some(footer) = self.footer_cache.get(&probe) {
-            return Ok(footer);
-        }
-        // A small footer may be a slice of a much larger initial read. Retain only its bytes.
-        let key = FooterKey::Encoded {
-            file_size,
-            bytes: ByteBuffer::copy_from(bytes.as_slice()),
+        let cached = if let Some(cached) = self.footer_cache.get(&probe) {
+            cached
+        } else {
+            // A small footer may be a slice of a much larger initial read. Retain only its bytes.
+            let retained = ByteBuffer::copy_from(bytes.as_slice());
+            let key = FooterKey::Encoded {
+                file_size,
+                bytes: retained.clone(),
+            };
+            self.footer_cache.try_get_with(key, || -> VortexResult<_> {
+                Ok(Arc::new(CachedFooter {
+                    footer: decode()?,
+                    proof: (retained.len() > INITIAL_READ_SIZE && retained.len() <= MAX_HINT_BYTES)
+                        .then_some((file_size, retained)),
+                }))
+            })?
         };
-        Ok(self.footer_cache.try_get_with(key, decode)?)
+        if let Some(hint) = hint {
+            if cached.proof.is_some() && bytes.len() > hint.initial_read_size {
+                self.wide_footers
+                    .get_or_init(WideFooters::default)
+                    .remember(hint.path, &cached);
+            } else if hint.replacing
+                && let Some(index) = self.wide_footers.get()
+            {
+                index.forget(hint.path);
+            }
+        }
+        Ok(cached.footer.clone())
     }
 }
 

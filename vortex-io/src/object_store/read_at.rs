@@ -14,6 +14,7 @@ use object_store::GetOptions;
 use object_store::GetRange;
 use object_store::GetResult;
 use object_store::GetResultPayload;
+use object_store::ObjectMeta;
 use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
 use vortex_array::buffer::BufferHandle;
@@ -44,8 +45,22 @@ pub struct ObjectStoreReadAt {
     allocator: BufferAllocatorRef,
     concurrency: usize,
     coalesce_config: Option<CoalesceConfig>,
-    version: Option<Arc<str>>,
+    revision: Option<Arc<ReadRevision>>,
     known_size: Option<u64>,
+}
+
+enum ReadRevision {
+    Version(String),
+    Observed { size: u64, e_tag: Option<String> },
+}
+
+impl ReadRevision {
+    fn version(&self) -> Option<&str> {
+        match self {
+            Self::Version(version) => Some(version),
+            Self::Observed { .. } => None,
+        }
+    }
 }
 
 impl ObjectStoreReadAt {
@@ -75,17 +90,28 @@ impl ObjectStoreReadAt {
             allocator,
             concurrency: DEFAULT_CONCURRENCY,
             coalesce_config: Some(CoalesceConfig::object_storage()),
-            version: None,
+            revision: None,
             known_size: None,
         }
     }
 
     pub(crate) fn with_listing_metadata(mut self, listing: &FileListing) -> Self {
-        self.version = listing
+        self.revision = listing
             .version
             .as_ref()
-            .map(|version| Arc::from(version.as_str()));
+            .map(|version| Arc::new(ReadRevision::Version(version.as_str().to_owned())));
         self.known_size = listing.versioned_size();
+        self
+    }
+
+    pub(super) fn with_current_metadata(mut self, meta: ObjectMeta) -> Self {
+        self.known_size = Some(meta.size);
+        if self.revision.is_none() {
+            self.revision = Some(Arc::new(ReadRevision::Observed {
+                size: meta.size,
+                e_tag: meta.e_tag,
+            }));
+        }
         self
     }
 
@@ -132,7 +158,7 @@ async fn read_object_store_range(
     path: ObjectPath,
     io_handle: Handle,
     allocator: BufferAllocatorRef,
-    version: Option<Arc<str>>,
+    revision: Option<Arc<ReadRevision>>,
     request: ReadAtRequest,
 ) -> VortexResult<BufferHandle> {
     let ReadAtRequest {
@@ -151,9 +177,26 @@ async fn read_object_store_range(
             range: Some(GetRange::Bounded(range.clone())),
             ..Default::default()
         },
-        version.as_deref(),
+        revision.as_deref().and_then(ReadRevision::version),
     )
     .await?;
+
+    if let Some(ReadRevision::Observed { size, e_tag }) = revision.as_deref() {
+        // An absolute range can still return the old footer from inside a growing object.
+        vortex_ensure!(
+            response.meta.size == *size
+                && e_tag
+                    .as_ref()
+                    .zip(response.meta.e_tag.as_ref())
+                    .is_none_or(|(before, after)| before == after),
+            "Object {path} changed while reading"
+        );
+        vortex_ensure!(
+            response.range == range,
+            "Object {path} returned range {:?}, expected {range:?}",
+            response.range
+        );
+    }
 
     let buffer = match response.payload {
         #[cfg(not(target_arch = "wasm32"))]
@@ -217,7 +260,7 @@ impl VortexReadAt for ObjectStoreReadAt {
         }
         let store = Arc::clone(&self.store);
         let path = self.path.clone();
-        let version = self.version.clone();
+        let revision = self.revision.clone();
         async move {
             let result = get_listed_version(
                 |options| store.get_opts(&path, options),
@@ -225,7 +268,7 @@ impl VortexReadAt for ObjectStoreReadAt {
                     head: true,
                     ..Default::default()
                 },
-                version.as_deref(),
+                revision.as_deref().and_then(ReadRevision::version),
             )
             .await?;
             Ok(result.meta.size)
@@ -243,7 +286,7 @@ impl VortexReadAt for ObjectStoreReadAt {
         let path = self.path.clone();
         let handle = self.handle.clone();
         let allocator = self.allocator.clone();
-        let version = self.version.clone();
+        let revision = self.revision.clone();
         let io_handle = handle.clone();
         handle
             .spawn_io(read_object_store_range(
@@ -251,7 +294,7 @@ impl VortexReadAt for ObjectStoreReadAt {
                 path,
                 io_handle,
                 allocator,
-                version,
+                revision,
                 ReadAtRequest::new(offset, length, alignment),
             ))
             .boxed()
@@ -266,7 +309,7 @@ impl VortexReadAt for ObjectStoreReadAt {
         let path = self.path.clone();
         let handle = self.handle.clone();
         let allocator = self.allocator.clone();
-        let version = self.version.clone();
+        let revision = self.revision.clone();
         let concurrency = self.concurrency.max(1);
         let (mut send, recv) = mpsc::channel(concurrency);
         let io_handle = handle.clone();
@@ -280,10 +323,10 @@ impl VortexReadAt for ObjectStoreReadAt {
                 let path = path.clone();
                 let io_handle = io_handle.clone();
                 let allocator = allocator.clone();
-                let version = version.clone();
+                let revision = revision.clone();
                 async move {
                     let result = read_object_store_range(
-                        store, path, io_handle, allocator, version, request,
+                        store, path, io_handle, allocator, revision, request,
                     )
                     .await;
                     (request, result)

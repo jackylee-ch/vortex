@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream;
+pub(crate) use session::FooterHint;
 pub use session::MultiFileSession;
 use session::MultiFileSessionExt;
 use tracing::debug;
@@ -250,10 +251,32 @@ pub async fn open_listed_file(
         session,
         source,
         file.versioned_size(),
+        None,
         cache_key.as_ref().zip(file.version.as_ref()),
         open_options_fn,
     )
     .await
+}
+
+/// Open the current object at a literal path, returning the metadata observed for this open.
+#[cfg(feature = "object_store")]
+pub async fn open_current_object(
+    fs: &vortex_io::object_store::ObjectStoreFileSystem,
+    path: &str,
+    session: &VortexSession,
+) -> VortexResult<(VortexFile, FileListing)> {
+    let (file, source) = fs.open_current(path).await?;
+    let key = file.version.as_ref().and_then(|_| fs.cache_key(&file));
+    let opened = open_cached_with_version(
+        session,
+        Arc::new(source),
+        file.size,
+        None,
+        key.as_ref().zip(file.version.as_ref()),
+        &|options| options,
+    )
+    .await?;
+    Ok((opened, file))
 }
 
 /// Open a Vortex file, validating the serialized footer before reusing its decoded layout.
@@ -272,7 +295,7 @@ pub async fn open_cached(
     if key.is_none() && source.uri().is_none() {
         vortex_bail!("Missing cache key");
     }
-    open_cached_with_version(session, source, file_size, None, open_options_fn).await
+    open_cached_with_version(session, source, file_size, key, None, open_options_fn).await
 }
 
 /// Open a Vortex file, reusing its session-cached footer only for the same file version.
@@ -283,6 +306,7 @@ async fn open_cached_with_version(
     session: &VortexSession,
     source: Arc<dyn VortexReadAt>,
     file_size: Option<u64>,
+    path: Option<&str>,
     versioned_key: Option<(&FileCacheKey, &FileVersion)>,
     open_options_fn: &(dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync),
 ) -> VortexResult<VortexFile> {
@@ -300,7 +324,10 @@ async fn open_cached_with_version(
         return options.with_footer(footer).open(source).await;
     }
 
-    let file = options.with_footer_cache().open(source).await?;
+    let file = options
+        .with_footer_cache()
+        .open_read_with_key(source, path)
+        .await?;
     if let Some((key, version)) = versioned_key {
         session
             .multi_file()
@@ -342,6 +369,7 @@ mod tests {
     use futures::future::BoxFuture;
     use rstest::rstest;
     use vortex_array::IntoArray;
+    use vortex_array::arrays::StructArray;
     use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::Nullability;
     use vortex_array::stats::Precision;
@@ -514,6 +542,7 @@ mod tests {
             &session,
             Arc::clone(&source),
             Some(before.len() as u64),
+            None,
             Some((&key, &version)),
             &|options| options,
         )
@@ -526,6 +555,7 @@ mod tests {
             &session,
             source,
             Some(before.len() as u64),
+            None,
             Some((&key, &version)),
             &|options| options,
         )
@@ -546,11 +576,72 @@ mod tests {
             &session,
             Arc::new(after.clone()),
             Some(after.len() as u64),
+            None,
             Some((&key, &FileVersion::new("version-2"))),
             &|options| options,
         )
         .await?;
         assert_eq!(file.row_count(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wide_footer_reopens_in_one_read_and_rejects_a_changed_schema() -> VortexResult<()> {
+        let session = VortexSession::empty()
+            .with::<LayoutSession>()
+            .with::<RuntimeSession>()
+            .with::<MultiFileSession>();
+        crate::register_default_encodings(&session);
+        crate::enable_all_registered_array_encodings(&session);
+        let name = "a".repeat(70_000);
+        let array = StructArray::from_fields(&[(&name, buffer![1u32].into_array())])?.into_array();
+        let mut output = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut output, array.to_array_stream())
+            .await?;
+        let bytes = output.freeze();
+        let mut replacement = bytes.as_slice().to_vec();
+        let at = replacement
+            .windows(16)
+            .position(|chunk| chunk == b"aaaaaaaaaaaaaaaa")
+            .expect("embedded field name");
+        assert!(at < bytes.len() - crate::open::INITIAL_READ_SIZE);
+        replacement[at] = b'b';
+        let replacement = ByteBuffer::from(replacement);
+        let reads = Arc::new(AtomicUsize::default());
+        let open = |bytes: ByteBuffer| {
+            open_cached(
+                &session,
+                Some("wide.vortex"),
+                Arc::new(CountingReadAt {
+                    bytes,
+                    reads: reads.clone(),
+                }),
+                None,
+                &|opts| opts,
+            )
+        };
+        let cold = open(bytes.clone()).await?;
+        assert_eq!(reads.swap(0, Ordering::SeqCst), 2);
+        let warm = open(bytes.clone()).await?;
+        assert_eq!(reads.swap(0, Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(cold.footer().layout(), warm.footer().layout()));
+        let rewritten = open(replacement).await?;
+        assert_eq!(reads.swap(0, Ordering::SeqCst), 1);
+        assert!(
+            rewritten
+                .dtype()
+                .as_struct_fields()
+                .find(&format!("b{}", &name[1..]))
+                .is_some()
+        );
+        let restored = open(bytes).await?;
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(
+            restored.footer().layout(),
+            cold.footer().layout()
+        ));
         Ok(())
     }
 
@@ -577,14 +668,21 @@ mod tests {
             &session,
             Arc::clone(&source),
             None,
+            None,
             Some((&key, &version)),
             &|opts| opts.with_dtype(dtype.clone()),
         )
         .await?;
         assert_eq!(file.dtype(), &dtype);
-        let result =
-            open_cached_with_version(&session, source, None, Some((&key, &version)), &|opts| opts)
-                .await;
+        let result = open_cached_with_version(
+            &session,
+            source,
+            None,
+            None,
+            Some((&key, &version)),
+            &|opts| opts,
+        )
+        .await;
         assert!(
             result
                 .err()
