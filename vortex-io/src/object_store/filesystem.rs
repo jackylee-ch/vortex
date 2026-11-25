@@ -86,7 +86,7 @@ impl ObjectStoreFileSystem {
         let path = object_path_from_literal(path);
         let meta = self.store.head(&path).await?;
         let listing = listing_from_meta(&meta);
-        let reader = ObjectStoreReadAt::new(self.store.clone(), path, self.handle.clone())
+        let reader = ObjectStoreReadAt::new(Arc::clone(&self.store), path, self.handle.clone())
             .with_listing_metadata(&listing)
             .with_current_metadata(meta);
         Ok((listing, reader))
@@ -234,9 +234,10 @@ mod tests {
 
     #[tokio::test]
     async fn direct_open_rejects_a_range_from_a_replaced_object() -> VortexResult<()> {
-        let store = Arc::new(InMemory::new());
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let path = object_path_from_literal("changed");
-        let fs = ObjectStoreFileSystem::new(store.clone(), Handle::find().expect("tokio runtime"));
+        let fs =
+            ObjectStoreFileSystem::new(Arc::clone(&store), Handle::find().expect("tokio runtime"));
         for replacement in [b"old+new".as_slice(), b"new".as_slice()] {
             store.put(&path, b"old".as_slice().into()).await?;
             let (_, reader) = fs.open_current("changed").await?;

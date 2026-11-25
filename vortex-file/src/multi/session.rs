@@ -191,7 +191,7 @@ impl MultiFileSession {
         if slot.fingerprint != hash {
             return None;
         }
-        Some((slot.current.upgrade()?, slot.previous.clone()))
+        Some((slot.current.upgrade()?, Weak::clone(&slot.previous)))
     }
 
     pub(crate) fn decode(

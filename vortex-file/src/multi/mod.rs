@@ -616,7 +616,7 @@ mod tests {
                 Some("wide.vortex"),
                 Arc::new(CountingReadAt {
                     bytes,
-                    reads: reads.clone(),
+                    reads: Arc::clone(&reads),
                 }),
                 None,
                 &|opts| opts,
@@ -633,7 +633,7 @@ mod tests {
             rewritten
                 .dtype()
                 .as_struct_fields()
-                .find(&format!("b{}", &name[1..]))
+                .find(format!("b{}", &name[1..]))
                 .is_some()
         );
         let restored = open(bytes).await?;
