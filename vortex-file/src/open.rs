@@ -38,6 +38,7 @@ use crate::VortexFile;
 use crate::footer::Footer;
 use crate::multi::FooterHint;
 use crate::multi::MultiFileSession;
+use crate::multi::VersionedFile;
 use crate::segments::BufferSegmentSource;
 use crate::segments::FileSegmentSource;
 use crate::segments::InitialReadSegmentCache;
@@ -110,7 +111,7 @@ impl<S: ArraySessionExt + LayoutSessionExt + RuntimeSessionExt + MemorySessionEx
 }
 
 impl VortexOpenOptions {
-    /// Reuse a decoded footer in this session when the opened file has the same serialized
+    /// Reuse parsed footer tables in this session when the opened file has the same serialized
     /// footer and length. Each open reads and validates its own footer bytes.
     /// On WebAssembly, opens decode directly without the native session cache.
     pub fn with_footer_cache(mut self) -> Self {
@@ -278,7 +279,7 @@ impl VortexOpenOptions {
 
         let footer = match opts.footer.take() {
             Some(footer) => footer,
-            None => block_on(opts.read_footer(&buffer, None))?.footer,
+            None => block_on(opts.read_footer(&buffer, None, None))?.footer,
         };
         let size = buffer.len() as u64;
         footer.validate_file_size(size)?;
@@ -303,13 +304,14 @@ impl VortexOpenOptions {
     ///
     /// This is the common path for files, object stores, and custom random-access sources.
     pub async fn open_read<R: VortexReadAt + Clone>(self, reader: R) -> VortexResult<VortexFile> {
-        self.open_read_with_key(reader, None).await
+        self.open_read_with_key(reader, None, None).await
     }
 
     pub(crate) async fn open_read_with_key<R: VortexReadAt + Clone>(
         self,
         reader: R,
         key: Option<&str>,
+        version: Option<VersionedFile<'_>>,
     ) -> VortexResult<VortexFile> {
         let segment_cache = self
             .segment_cache
@@ -335,7 +337,7 @@ impl VortexOpenOptions {
                 initial_segments: HashMap::default(),
             }
         } else {
-            self.read_footer(&reader, key).await?
+            self.read_footer(&reader, key, version).await?
         };
 
         // With a segment cache, also store the segments that the footer read covered, so that a
@@ -391,6 +393,7 @@ impl VortexOpenOptions {
         &self,
         read: &dyn VortexReadAt,
         key: Option<&str>,
+        version: Option<VersionedFile<'_>>,
     ) -> VortexResult<FooterRead> {
         // Fetch the file size and perform the initial read.
         let file_size = match self.file_size {
@@ -400,7 +403,7 @@ impl VortexOpenOptions {
         let minimum = self.initial_read_size.max(INITIAL_READ_SIZE);
         let cache = (self.cache_footer && self.dtype.is_none() && !cfg!(target_arch = "wasm32"))
             .then(|| self.session.get::<MultiFileSession>());
-        let path = if cache.is_some() && file_size > minimum as u64 {
+        let path = if version.is_none() && cache.is_some() && file_size > minimum as u64 {
             key.or_else(|| read.uri().map(AsRef::as_ref))
         } else {
             None
@@ -431,14 +434,22 @@ impl VortexOpenOptions {
         );
         if let Some((current, previous)) = &candidate {
             if proof.is_some_and(|proof| initial_read.as_slice().ends_with(proof.as_slice())) {
-                return Self::finish_footer_read(current.footer.clone(), file_size, &initial_read);
+                return Self::finish_footer_read(
+                    current.footer.bind(None, &self.session)?,
+                    file_size,
+                    &initial_read,
+                );
             }
             if let Some(previous) = previous.upgrade()
                 && previous
                     .proof(file_size)
                     .is_some_and(|proof| initial_read.as_slice() == proof.as_slice())
             {
-                return Self::finish_footer_read(previous.footer.clone(), file_size, &initial_read);
+                return Self::finish_footer_read(
+                    previous.footer.bind(None, &self.session)?,
+                    file_size,
+                    &initial_read,
+                );
             }
         }
         let hint = path.map(|path| FooterHint {
@@ -451,7 +462,7 @@ impl VortexOpenOptions {
             .with_some_dtype(self.dtype.clone());
 
         let footer = loop {
-            match deserializer.deserialize_with_cache(cache.as_deref(), hint)? {
+            match deserializer.deserialize_with_cache(cache.as_deref(), hint, version)? {
                 DeserializeStep::NeedMoreData { offset, len } => {
                     let more_data = read
                         .read_at(offset, len, Alignment::none())
@@ -909,7 +920,7 @@ mod tests {
             .await?;
         let footer = session
             .open_options()
-            .read_footer(&ByteBuffer::from(buf), None)
+            .read_footer(&ByteBuffer::from(buf), None, None)
             .await?
             .footer;
 

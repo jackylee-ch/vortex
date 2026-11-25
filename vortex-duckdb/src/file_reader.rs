@@ -539,11 +539,16 @@ pub fn footer_get_cached(bind: &mut BindState, path: &str) -> VortexResult<Optio
         Some(RUNTIME.block_on(open_local_file(&url))?.footer().clone())
     } else {
         let (fs, fs_path) = resolve_object_store(&url)?;
-        RUNTIME.block_on(fs.head(&fs_path))?.and_then(|listing| {
-            let version = listing.version.as_ref()?;
-            let key = fs.cache_key(&listing)?;
-            SESSION.get::<MultiFileSession>().get_footer(&key, version)
-        })
+        if let Some(listing) = RUNTIME.block_on(fs.head(&fs_path))?
+            && let Some(version) = &listing.version
+            && let Some(key) = fs.cache_key(&listing)
+        {
+            SESSION
+                .get::<MultiFileSession>()
+                .get_footer(&key, version, &SESSION)?
+        } else {
+            None
+        }
     };
     let Some(footer) = footer else {
         bind.no_footer_caches = true;

@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use flatbuffers::root;
 use vortex_array::dtype::DType;
 use vortex_array::flatbuffers::FlatBuffer;
 use vortex_array::flatbuffers::ReadFlatBuffer;
@@ -21,12 +20,13 @@ use crate::MAGIC_BYTES;
 use crate::POSTSCRIPT_LEN_BYTES;
 use crate::VERSION;
 use crate::VERSION_BYTES;
-use crate::footer::FileStatistics;
+use crate::footer::PreparedFooter;
 use crate::footer::SegmentSpec;
 use crate::footer::postscript::Postscript;
 use crate::footer::postscript::PostscriptSegment;
 use crate::multi::FooterHint;
 use crate::multi::MultiFileSession;
+use crate::multi::VersionedFile;
 
 /// Deserialize a footer from the end of a Vortex file or created from a
 /// [`crate::footer::FooterSerializer`].
@@ -107,13 +107,14 @@ impl FooterDeserializer {
     ///
     /// Returns the next missing input requirement or the finished [`Footer`].
     pub fn deserialize(&mut self) -> VortexResult<DeserializeStep> {
-        self.deserialize_with_cache(None, None)
+        self.deserialize_with_cache(None, None, None)
     }
 
     pub(crate) fn deserialize_with_cache(
         &mut self,
         cache: Option<&MultiFileSession>,
         hint: Option<FooterHint<'_>>,
+        version: Option<VersionedFile<'_>>,
     ) -> VortexResult<DeserializeStep> {
         let (postscript, trailer_len) = if let Some(postscript) = &self.postscript {
             postscript
@@ -175,33 +176,39 @@ impl FooterDeserializer {
             });
         }
 
-        let decode = || self.decode(postscript, dtype_segment, initial_offset, file_size);
+        let prepare = || self.prepare(postscript, dtype_segment, initial_offset, file_size);
         let footer = if let Some(cache) = cache
             && self.dtype.is_none()
         {
             let start = usize::try_from(footer_offset - initial_offset)?;
-            cache.decode(file_size, self.buffer.slice(start..), hint, decode)?
+            let cached = cache.prepare(file_size, self.buffer.slice(start..), hint, prepare)?;
+            let footer = cached.footer.bind(None, &self.session)?;
+            if let Some((key, version)) = version {
+                cache.put_version(key, version, cached);
+            }
+            footer
         } else {
-            decode()?
+            prepare()?.bind(self.dtype.as_ref(), &self.session)?
         };
         Ok(DeserializeStep::Done(footer))
     }
 
-    fn decode(
+    fn prepare(
         &self,
         postscript: &Postscript,
         dtype_segment: Option<&PostscriptSegment>,
         initial_offset: u64,
         file_size: u64,
-    ) -> VortexResult<Footer> {
+    ) -> VortexResult<PreparedFooter> {
+        let slice = |segment: &PostscriptSegment| {
+            checked_segment_slice(&self.buffer, initial_offset, segment)
+        };
         let dtype = dtype_segment
-            .map(|segment| self.parse_dtype(initial_offset, &self.buffer, segment))
-            .transpose()?
-            .unwrap_or_else(|| self.dtype.clone().vortex_expect("DType was provided"));
-        // File statistics are optional, so ones that can't be read are dropped rather than
-        // failing the open.
-        let file_stats = postscript.statistics.as_ref().and_then(|segment| {
-            self.parse_file_statistics(initial_offset, &self.buffer, segment, &dtype, &self.session)
+            .map(|segment| slice(segment).map(FlatBuffer::copy_from))
+            .transpose()?;
+        let statistics = postscript.statistics.as_ref().and_then(|segment| {
+            slice(segment)
+                .map(ByteBuffer::copy_from)
                 .inspect_err(|error| tracing::warn!(%error, "ignoring unreadable file statistics"))
                 .ok()
         });
@@ -242,13 +249,20 @@ impl FooterDeserializer {
             })
             .collect::<VortexResult<Arc<[_]>>>()?;
 
-        self.parse_footer(
-            initial_offset,
-            &self.buffer,
-            postscript,
+        let dtype_and_statistics_bytes = postscript
+            .dtype
+            .iter()
+            .chain(&postscript.statistics)
+            .fold(0usize, |size, segment| {
+                size.saturating_add(segment.length as usize)
+            });
+        PreparedFooter::parse(
+            slice(&postscript.footer)?,
+            FlatBuffer::copy_from(slice(&postscript.layout)?),
             dtype,
-            file_stats,
+            statistics,
             metadata,
+            dtype_and_statistics_bytes,
         )
     }
 
@@ -298,74 +312,6 @@ impl FooterDeserializer {
         let postscript =
             Postscript::read_flatbuffer_bytes(&initial_read[eof_loc - ps_size..eof_loc])?;
         Ok((postscript, ps_size + EOF_SIZE))
-    }
-
-    /// Parse the DType from the initial read.
-    fn parse_dtype(
-        &self,
-        initial_offset: u64,
-        initial_read: &[u8],
-        segment: &PostscriptSegment,
-    ) -> VortexResult<DType> {
-        let sliced_buffer = FlatBuffer::copy_from(checked_segment_slice(
-            initial_read,
-            initial_offset,
-            segment,
-        )?);
-        DType::from_flatbuffer(sliced_buffer, &self.session)
-    }
-
-    /// Parse the [`FileStatistics`] from the initial read buffer.
-    fn parse_file_statistics(
-        &self,
-        initial_offset: u64,
-        initial_read: &[u8],
-        segment: &PostscriptSegment,
-        dtype: &DType,
-        session: &VortexSession,
-    ) -> VortexResult<FileStatistics> {
-        let sliced_buffer = checked_segment_slice(initial_read, initial_offset, segment)?;
-
-        let fb = root::<crate::flatbuffers::footer::FileStatistics>(sliced_buffer)?;
-        FileStatistics::from_flatbuffer(&fb, dtype, session)
-    }
-
-    /// Parse the rest of the footer from the initial read.
-    fn parse_footer(
-        &self,
-        initial_offset: u64,
-        initial_read: &[u8],
-        postscript: &Postscript,
-        dtype: DType,
-        file_stats: Option<FileStatistics>,
-        metadata: Arc<[(String, SegmentSpec)]>,
-    ) -> VortexResult<Footer> {
-        let footer_segment = &postscript.footer;
-        let footer_bytes = checked_segment_slice(initial_read, initial_offset, footer_segment)?;
-
-        let layout_segment = &postscript.layout;
-        let layout_bytes = FlatBuffer::copy_from(checked_segment_slice(
-            initial_read,
-            initial_offset,
-            layout_segment,
-        )?);
-
-        let dtype_and_statistics_bytes = postscript
-            .dtype
-            .iter()
-            .chain(&postscript.statistics)
-            .fold(0usize, |size, segment| {
-                size.saturating_add(segment.length as usize)
-            });
-        Footer::from_flatbuffer(
-            footer_bytes,
-            layout_bytes,
-            dtype,
-            file_stats,
-            metadata,
-            dtype_and_statistics_bytes,
-            &self.session,
-        )
     }
 }
 

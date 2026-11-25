@@ -22,6 +22,7 @@ mod deserializer;
 pub use deserializer::*;
 pub use field_sizes::CompressedFieldSizes;
 pub use file_statistics::FileStatistics;
+use flatbuffers::Follow;
 use flatbuffers::root;
 use itertools::Itertools;
 pub use segment::*;
@@ -35,7 +36,7 @@ use vortex_error::vortex_err;
 use vortex_io::segments::SegmentLocation;
 use vortex_layout::LayoutId;
 use vortex_layout::LayoutRef;
-use vortex_layout::layout_from_flatbuffer_with_options;
+use vortex_layout::VerifiedLayout;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
@@ -77,39 +78,28 @@ pub struct Footer {
     approx_byte_size: Option<usize>,
 }
 
-impl Footer {
-    pub fn new(
-        root_layout: LayoutRef,
-        segments: Arc<[SegmentSpec]>,
-        statistics: Option<FileStatistics>,
-        array_read_ctx: ReadContext,
-    ) -> Self {
-        Self {
-            root_layout,
-            segments_with_metadata: Arc::clone(&segments),
-            segments_end: segments_end(&segments),
-            segments,
-            statistics,
-            metadata: Arc::from([]),
-            array_read_ctx,
-            approx_byte_size: None,
-        }
-    }
+/// Wire metadata that can be shared without retaining a session or the result of a plugin lookup.
+pub(crate) struct PreparedFooter {
+    layout: VerifiedLayout,
+    dtype: Option<FlatBuffer>,
+    statistics: Option<VerifiedFileStatistics>,
+    layout_read_ctx: ReadContext,
+    array_read_ctx: ReadContext,
+    segments: Arc<[SegmentSpec]>,
+    metadata: MetadataSegments,
+    segments_with_metadata: Arc<[SegmentSpec]>,
+    segments_end: Option<u64>,
+    pub(crate) approx_byte_size: usize,
+}
 
-    pub(crate) fn with_approx_byte_size(mut self, approx_byte_size: usize) -> Self {
-        self.approx_byte_size = Some(approx_byte_size);
-        self
-    }
-
-    /// Read the [`Footer`] from a flatbuffer.
-    pub(crate) fn from_flatbuffer(
+impl PreparedFooter {
+    fn parse(
         footer_bytes: &[u8],
         layout_bytes: FlatBuffer,
-        dtype: DType,
-        statistics: Option<FileStatistics>,
-        metadata: Arc<[(String, SegmentSpec)]>,
+        dtype: Option<FlatBuffer>,
+        statistics: Option<ByteBuffer>,
+        metadata: MetadataSegments,
         dtype_and_statistics_bytes: usize,
-        session: &VortexSession,
     ) -> VortexResult<Self> {
         let metadata_bytes: usize = metadata
             .iter()
@@ -142,15 +132,6 @@ impl Footer {
             .collect();
         let array_read_ctx = ReadContext::new(array_ids);
 
-        let root_layout = layout_from_flatbuffer_with_options(
-            layout_bytes,
-            &dtype,
-            &layout_read_ctx,
-            &array_read_ctx,
-            session,
-            session.allows_unknown(),
-        )?;
-
         let segments: Arc<[SegmentSpec]> = fb_footer
             .segment_specs()
             .ok_or_else(|| vortex_err!("FileLayout missing segment specs"))?
@@ -166,15 +147,104 @@ impl Footer {
         let segments_with_metadata = segments_with_metadata(&segments, &metadata);
 
         Ok(Self {
-            root_layout,
+            layout: VerifiedLayout::new(layout_bytes)?,
+            dtype,
+            statistics: statistics.and_then(|bytes| {
+                VerifiedFileStatistics::new(bytes)
+                    .inspect_err(
+                        |error| tracing::warn!(%error, "ignoring unreadable file statistics"),
+                    )
+                    .ok()
+            }),
+            layout_read_ctx,
+            array_read_ctx,
+            segments,
+            metadata,
             segments_end: segments_end(&segments_with_metadata),
             segments_with_metadata,
+            approx_byte_size,
+        })
+    }
+
+    pub(crate) fn bind(
+        &self,
+        dtype: Option<&DType>,
+        session: &VortexSession,
+    ) -> VortexResult<Footer> {
+        let dtype = match dtype {
+            Some(dtype) => dtype.clone(),
+            None => DType::from_flatbuffer(
+                self.dtype
+                    .clone()
+                    .ok_or_else(|| vortex_err!("Missing file dtype"))?,
+                session,
+            )?,
+        };
+        let statistics = self.statistics.as_ref().and_then(|stats| {
+            FileStatistics::from_flatbuffer(&stats.root(), &dtype, session)
+                .inspect_err(|error| tracing::warn!(%error, "ignoring unreadable file statistics"))
+                .ok()
+        });
+        let root_layout = self.layout.deserialize(
+            &dtype,
+            &self.layout_read_ctx,
+            &self.array_read_ctx,
+            session,
+            session.allows_unknown(),
+        )?;
+
+        Ok(Footer {
+            root_layout,
+            statistics,
+            segments_end: self.segments_end,
+            segments_with_metadata: Arc::clone(&self.segments_with_metadata),
+            segments: Arc::clone(&self.segments),
+            metadata: Arc::clone(&self.metadata),
+            array_read_ctx: self.array_read_ctx.clone(),
+            approx_byte_size: Some(self.approx_byte_size),
+        })
+    }
+}
+
+struct VerifiedFileStatistics {
+    bytes: ByteBuffer,
+    root: usize,
+}
+
+impl VerifiedFileStatistics {
+    fn new(bytes: ByteBuffer) -> VortexResult<Self> {
+        let root = root::<fb::FileStatistics>(&bytes)?._tab.loc();
+        Ok(Self { bytes, root })
+    }
+
+    fn root(&self) -> fb::FileStatistics<'_> {
+        // SAFETY: new verifies the complete table at this offset in these immutable bytes.
+        unsafe { fb::FileStatistics::follow(&self.bytes, self.root) }
+    }
+}
+
+impl Footer {
+    pub fn new(
+        root_layout: LayoutRef,
+        segments: Arc<[SegmentSpec]>,
+        statistics: Option<FileStatistics>,
+        array_read_ctx: ReadContext,
+    ) -> Self {
+        Self {
+            root_layout,
+            segments_with_metadata: Arc::clone(&segments),
+            segments_end: segments_end(&segments),
             segments,
             statistics,
-            metadata,
+            metadata: Arc::from([]),
             array_read_ctx,
-            approx_byte_size: Some(approx_byte_size),
-        })
+            approx_byte_size: None,
+        }
+    }
+
+    pub(crate) fn with_approx_byte_size(mut self, approx_byte_size: usize) -> Self {
+        self.approx_byte_size = Some(approx_byte_size);
+        self
     }
 
     /// Returns the root [`LayoutRef`] of the file.

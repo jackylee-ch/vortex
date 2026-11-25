@@ -23,7 +23,7 @@ mod common;
 use common::enable_all_registered_array_encodings;
 
 #[tokio::test]
-async fn identical_footer_reuses_layout_and_reads_current_metadata() -> VortexResult<()> {
+async fn identical_footer_reuses_segments_and_reads_current_metadata() -> VortexResult<()> {
     let session = VortexSession::empty()
         .with::<LayoutSession>()
         .with::<RuntimeSession>()
@@ -54,8 +54,8 @@ async fn identical_footer_reuses_layout_and_reads_current_metadata() -> VortexRe
         .open(Arc::new(ByteBuffer::from(replacement)))
         .await?;
     assert!(Arc::ptr_eq(
-        first.footer().layout(),
-        other.footer().layout()
+        first.footer().segment_map(),
+        other.footer().segment_map()
     ));
     assert_eq!(
         first.metadata_segment("label").map(ByteBuffer::as_slice),

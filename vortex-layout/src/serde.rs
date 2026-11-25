@@ -5,6 +5,7 @@ use std::env;
 use std::sync::LazyLock;
 
 use flatbuffers::FlatBufferBuilder;
+use flatbuffers::Follow;
 use flatbuffers::VerifierOptions;
 use flatbuffers::WIPOffset;
 use flatbuffers::root_with_opts;
@@ -65,58 +66,88 @@ pub fn layout_from_flatbuffer_with_options(
     session: &VortexSession,
     allow_unknown: bool,
 ) -> VortexResult<LayoutRef> {
-    let layout_session = session.layouts();
-    let layouts = layout_session.registry();
-    let fb_layout = root_with_opts::<layout::Layout>(&LAYOUT_VERIFIER, &flatbuffer)?;
-    let encoding_id = layout_ctx
-        .resolve(fb_layout.encoding())
-        .ok_or_else(|| vortex_err!("Invalid encoding ID: {}", fb_layout.encoding()))?;
-    let encoding = layouts.get(&encoding_id);
+    VerifiedLayout::new(flatbuffer)?.deserialize(dtype, layout_ctx, ctx, session, allow_unknown)
+}
 
-    if encoding.is_none() && allow_unknown {
-        return foreign_layout_from_fb(fb_layout, dtype, layout_ctx);
+/// A verified layout tree in immutable wire storage. Each open resolves its layout plugins
+/// using the supplied session.
+pub struct VerifiedLayout {
+    buffer: FlatBuffer,
+    root: usize,
+}
+
+impl VerifiedLayout {
+    /// Check the complete tree using the file layout verifier limits.
+    pub fn new(buffer: FlatBuffer) -> VortexResult<Self> {
+        let root = root_with_opts::<layout::Layout>(&LAYOUT_VERIFIER, &buffer)?
+            ._tab
+            .loc();
+        Ok(Self { buffer, root })
     }
-    let encoding =
-        encoding.ok_or_else(|| vortex_err!("Invalid encoding ID: {}", fb_layout.encoding()))?;
 
-    // SAFETY: we validate the flatbuffer above in the `root` call, and extract a loc.
-    let viewed_children = unsafe {
-        ViewedLayoutChildren::new_unchecked(
-            flatbuffer.clone(),
-            fb_layout._tab.loc(),
-            ctx.clone(),
-            layout_ctx.clone(),
-            layouts.clone(),
-            allow_unknown,
-            session.clone(),
-        )
-    };
+    /// Construct a layout with the current session's plugins.
+    pub fn deserialize(
+        &self,
+        dtype: &DType,
+        layout_ctx: &ReadContext,
+        ctx: &ReadContext,
+        session: &VortexSession,
+        allow_unknown: bool,
+    ) -> VortexResult<LayoutRef> {
+        let layout_session = session.layouts();
+        let layouts = layout_session.registry();
+        // SAFETY: new validates this root and the buffer is immutable for its entire lifetime.
+        let fb_layout = unsafe { layout::Layout::follow(&self.buffer, self.root) };
+        let encoding_id = layout_ctx
+            .resolve(fb_layout.encoding())
+            .ok_or_else(|| vortex_err!("Invalid encoding ID: {}", fb_layout.encoding()))?;
+        let encoding = layouts.get(&encoding_id);
 
-    let build_ctx = LayoutBuildContext {
-        session,
-        array_read_ctx: ctx,
-    };
-    let layout = encoding.deserialize(
-        LayoutDeserialization {
-            serialized_id: encoding_id,
-            dtype,
-            row_count: fb_layout.row_count(),
-            metadata: fb_layout
-                .metadata()
-                .map(|m| m.bytes())
-                .unwrap_or_else(|| &[]),
-            segment_ids: fb_layout
-                .segments()
-                .unwrap_or_default()
-                .iter()
-                .map(SegmentId::from)
-                .collect(),
-            children: &viewed_children,
-        },
-        &build_ctx,
-    )?;
+        if encoding.is_none() && allow_unknown {
+            return foreign_layout_from_fb(fb_layout, dtype, layout_ctx);
+        }
+        let encoding =
+            encoding.ok_or_else(|| vortex_err!("Invalid encoding ID: {}", fb_layout.encoding()))?;
 
-    Ok(layout)
+        // SAFETY: this is the validated root in the same buffer.
+        let viewed_children = unsafe {
+            ViewedLayoutChildren::new_unchecked(
+                self.buffer.clone(),
+                fb_layout._tab.loc(),
+                ctx.clone(),
+                layout_ctx.clone(),
+                layouts.clone(),
+                allow_unknown,
+                session.clone(),
+            )
+        };
+
+        let build_ctx = LayoutBuildContext {
+            session,
+            array_read_ctx: ctx,
+        };
+        let layout = encoding.deserialize(
+            LayoutDeserialization {
+                serialized_id: encoding_id,
+                dtype,
+                row_count: fb_layout.row_count(),
+                metadata: fb_layout
+                    .metadata()
+                    .map(|m| m.bytes())
+                    .unwrap_or_else(|| &[]),
+                segment_ids: fb_layout
+                    .segments()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(SegmentId::from)
+                    .collect(),
+                children: &viewed_children,
+            },
+            &build_ctx,
+        )?;
+
+        Ok(layout)
+    }
 }
 
 fn foreign_layout_from_fb(

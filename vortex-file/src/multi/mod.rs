@@ -36,6 +36,8 @@ use crate::OpenOptionsSessionExt;
 use crate::VortexFile;
 use crate::VortexOpenOptions;
 
+pub(crate) type VersionedFile<'a> = (&'a FileCacheKey, &'a FileVersion);
+
 /// A builder that discovers multiple Vortex files from glob patterns and constructs a
 /// [`MultiLayoutDataSource`] to scan them as a single data source.
 ///
@@ -236,7 +238,7 @@ fn create_local_filesystem(_session: &VortexSession) -> VortexResult<FileSystemR
     );
 }
 
-/// Open a listed file, honoring its storage version and sharing decoded footers within the session.
+/// Open a listed file, honoring its storage version and sharing footer tables within the session.
 pub async fn open_listed_file(
     fs: &dyn FileSystem,
     file: &FileListing,
@@ -279,7 +281,7 @@ pub async fn open_current_object(
     Ok((opened, file))
 }
 
-/// Open a Vortex file, validating the serialized footer before reusing its decoded layout.
+/// Open a Vortex file, validating the serialized footer before reusing its segment tables.
 ///
 /// "key" is the optional cache key provided by user. If it's not found,
 /// source.uri() is probed. If there's no uri(), this function errors.
@@ -307,7 +309,7 @@ async fn open_cached_with_version(
     source: Arc<dyn VortexReadAt>,
     file_size: Option<u64>,
     path: Option<&str>,
-    versioned_key: Option<(&FileCacheKey, &FileVersion)>,
+    versioned_key: Option<VersionedFile<'_>>,
     open_options_fn: &(dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync),
 ) -> VortexResult<VortexFile> {
     let mut options = open_options_fn(session.open_options());
@@ -319,21 +321,15 @@ async fn open_cached_with_version(
     }
 
     if let Some((key, version)) = versioned_key
-        && let Some(footer) = session.multi_file().get_footer(key, version)
+        && let Some(footer) = session.multi_file().get_footer(key, version, session)?
     {
         return options.with_footer(footer).open(source).await;
     }
 
-    let file = options
+    options
         .with_footer_cache()
-        .open_read_with_key(source, path)
-        .await?;
-    if let Some((key, version)) = versioned_key {
-        session
-            .multi_file()
-            .put_footer(key, file.footer().clone(), version);
-    }
-    Ok(file)
+        .open_read_with_key(source, path, versioned_key)
+        .await
 }
 
 /// A [`LayoutReaderFactory`] that lazily opens a single Vortex file and returns its layout reader.
@@ -361,6 +357,7 @@ impl LayoutReaderFactory for VortexFileReaderFactory {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::fmt;
     use std::ops::Range;
     use std::sync::atomic::AtomicUsize;
@@ -381,12 +378,131 @@ mod tests {
     use vortex_expr::pack;
     use vortex_io::VortexReadAt;
     use vortex_io::session::RuntimeSession;
+    use vortex_layout::LayoutBuildContext;
+    use vortex_layout::LayoutDeserialization;
+    use vortex_layout::LayoutId;
+    use vortex_layout::LayoutPlugin;
+    use vortex_layout::LayoutPluginRef;
+    use vortex_layout::LayoutRef;
     use vortex_layout::session::LayoutSession;
+    use vortex_layout::session::LayoutSessionExt;
     use vortex_scan::ScanRequest;
     use vortex_session::VortexSession;
 
     use super::*;
     use crate::WriteOptionsSessionExt;
+
+    async fn cached_file_fixture() -> VortexResult<(VortexSession, ByteBuffer)> {
+        let session = VortexSession::empty()
+            .with::<RuntimeSession>()
+            .with::<LayoutSession>();
+        crate::register_default_encodings(&session);
+        crate::enable_all_registered_array_encodings(&session);
+        let mut data = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut data, buffer![11u32, 12].into_array().to_array_stream())
+            .await?;
+        Ok((session, data.freeze()))
+    }
+
+    #[tokio::test]
+    async fn cached_layout_is_released_with_the_session() -> VortexResult<()> {
+        let (session, data) = cached_file_fixture().await?;
+        let mut roots = Vec::new();
+        for cached in [false, true] {
+            let opts = session.open_options();
+            let opts = if cached {
+                opts.with_footer_cache()
+            } else {
+                opts
+            };
+            let file = opts.open(Arc::new(data.clone())).await?;
+            roots.push(Arc::downgrade(file.footer().layout()));
+        }
+        drop(session);
+        assert!(
+            roots[0].upgrade().is_none(),
+            "uncached root outlived its session"
+        );
+        assert!(
+            roots[1].upgrade().is_none(),
+            "cached root outlived its session"
+        );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct Alias(LayoutId, LayoutPluginRef);
+    impl LayoutPlugin for Alias {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn id(&self) -> LayoutId {
+            self.0
+        }
+        fn deserialize(
+            &self,
+            mut parts: LayoutDeserialization<'_>,
+            ctx: &LayoutBuildContext<'_>,
+        ) -> VortexResult<LayoutRef> {
+            parts.serialized_id = self.1.id();
+            self.1.deserialize(parts, ctx)
+        }
+    }
+
+    #[rstest]
+    #[case::by_contents(false)]
+    #[case::by_version(true)]
+    #[tokio::test]
+    async fn reopened_file_uses_the_newly_registered_root_plugin(
+        #[case] versioned: bool,
+    ) -> VortexResult<()> {
+        let (session, data) = cached_file_fixture().await?;
+        let known = session.open_options().open(Arc::new(data.clone())).await?;
+        let root = known.footer().layout().encoding_id();
+        let plugin = session
+            .layouts()
+            .registry()
+            .get(&root)
+            .expect("registered builtin");
+        let alias = root.as_str().replacen("vortex", "custom", 1);
+        assert_ne!(alias, root.as_str());
+        let mut data = data.as_slice().to_vec();
+        let pos = data
+            .windows(root.as_str().len())
+            .rposition(|name| name == root.as_str().as_bytes())
+            .expect("root layout spec");
+        data[pos..pos + alias.len()].copy_from_slice(alias.as_bytes());
+        let data = ByteBuffer::from(data);
+        session.allow_unknown();
+        let version = FileVersion::new("v1");
+        let key = FileCacheKey::new("plugin.vortex");
+        let open = || {
+            open_cached_with_version(
+                &session,
+                Arc::new(data.clone()),
+                Some(data.len() as u64),
+                None,
+                versioned.then_some((&key, &version)),
+                &|options| options,
+            )
+        };
+        let placeholder = open().await?;
+        assert!(placeholder.layout_reader().is_err());
+        #[expect(clippy::disallowed_methods, reason = "the alias comes from the file")]
+        let alias_id = LayoutId::new(&alias);
+        let alias = Arc::new(Alias(alias_id, plugin));
+        let session_plugin = Arc::downgrade(&alias);
+        session.layouts().register(LayoutPluginRef::new_arc(alias));
+        let fresh = session.open_options().open(Arc::new(data.clone())).await?;
+        fresh.layout_reader()?;
+        let cached = open().await?;
+        cached.layout_reader()?;
+        drop((known, placeholder, fresh, cached, session));
+        assert!(session_plugin.upgrade().is_none());
+        Ok(())
+    }
 
     #[derive(Clone)]
     struct CountingReadAt {
@@ -626,7 +742,10 @@ mod tests {
         assert_eq!(reads.swap(0, Ordering::SeqCst), 2);
         let warm = open(bytes.clone()).await?;
         assert_eq!(reads.swap(0, Ordering::SeqCst), 1);
-        assert!(Arc::ptr_eq(cold.footer().layout(), warm.footer().layout()));
+        assert!(Arc::ptr_eq(
+            cold.footer().segment_map(),
+            warm.footer().segment_map()
+        ));
         let rewritten = open(replacement).await?;
         assert_eq!(reads.swap(0, Ordering::SeqCst), 1);
         assert!(
@@ -639,8 +758,8 @@ mod tests {
         let restored = open(bytes).await?;
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         assert!(Arc::ptr_eq(
-            restored.footer().layout(),
-            cold.footer().layout()
+            restored.footer().segment_map(),
+            cold.footer().segment_map()
         ));
         Ok(())
     }
@@ -781,7 +900,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn equivalent_filesystems_share_the_decoded_footer() -> VortexResult<()> {
+    async fn distinct_version_keys_share_tables_after_reading_matching_bytes() -> VortexResult<()> {
+        let (session, bytes) = cached_file_fixture().await?;
+        let first_key = FileCacheKey::new("store-a:file");
+        let second_key = FileCacheKey::new("store-b:file");
+        let version = FileVersion::new("v1");
+        let open = |key| {
+            open_cached_with_version(
+                &session,
+                Arc::new(bytes.clone()),
+                Some(bytes.len() as u64),
+                None,
+                Some((key, &version)),
+                &|options| options,
+            )
+        };
+        let first = open(&first_key).await?;
+        let second = open(&second_key).await?;
+        assert!(Arc::ptr_eq(
+            first.footer().segment_map(),
+            second.footer().segment_map()
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn equivalent_filesystems_share_the_segment_table() -> VortexResult<()> {
         let session = VortexSession::empty()
             .with::<LayoutSession>()
             .with::<RuntimeSession>()
@@ -806,7 +950,10 @@ mod tests {
         let options = |options: VortexOpenOptions| options;
         let a = open_listed_file(first.as_ref(), &listing, &session, &options).await?;
         let b = open_listed_file(second.as_ref(), &listing, &session, &options).await?;
-        assert!(Arc::ptr_eq(a.footer().layout(), b.footer().layout()));
+        assert!(Arc::ptr_eq(
+            a.footer().segment_map(),
+            b.footer().segment_map()
+        ));
         Ok(())
     }
 
