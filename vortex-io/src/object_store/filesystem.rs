@@ -86,8 +86,13 @@ impl ObjectStoreFileSystem {
         let path = object_path_from_literal(path);
         let meta = self.store.head(&path).await?;
         let listing = listing_from_meta(&meta);
-        let reader = ObjectStoreReadAt::new(Arc::clone(&self.store), path, self.handle.clone())
-            .with_listing_metadata(&listing, Some(meta));
+        let reader = ObjectStoreReadAt::from_listing(
+            Arc::clone(&self.store),
+            path,
+            self.handle.clone(),
+            &listing,
+            Some(meta),
+        );
         Ok((listing, reader))
     }
 
@@ -152,14 +157,13 @@ impl FileSystem for ObjectStoreFileSystem {
     }
 
     async fn open_listing(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
-        Ok(Arc::new(
-            ObjectStoreReadAt::new(
-                Arc::clone(&self.store),
-                object_path_from_literal(&file.path),
-                self.handle.clone(),
-            )
-            .with_listing_metadata(file, None),
-        ))
+        Ok(Arc::new(ObjectStoreReadAt::from_listing(
+            Arc::clone(&self.store),
+            object_path_from_literal(&file.path),
+            self.handle.clone(),
+            file,
+            None,
+        )))
     }
 
     fn cache_key(&self, file: &FileListing) -> Option<FileCacheKey> {
@@ -231,13 +235,20 @@ mod tests {
         Ok(())
     }
 
+    enum OpenMode {
+        Current,
+        Listed,
+        Single,
+    }
+
     #[tokio::test]
     #[rstest]
-    #[case::direct(false, true)]
-    #[case::listed_size(true, true)]
-    #[case::listed_range(true, false)]
+    #[case::direct(OpenMode::Current, true)]
+    #[case::listed_size(OpenMode::Listed, true)]
+    #[case::listed_range(OpenMode::Listed, false)]
+    #[case::single_file(OpenMode::Single, true)]
     async fn open_rejects_a_range_from_a_replaced_object(
-        #[case] listed: bool,
+        #[case] mode: OpenMode,
         #[case] read_size: bool,
     ) -> VortexResult<()> {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
@@ -246,11 +257,13 @@ mod tests {
             ObjectStoreFileSystem::new(Arc::clone(&store), Handle::find().expect("tokio runtime"));
         for replacement in [b"old+new".as_slice(), b"new".as_slice()] {
             store.put(&path, b"old".as_slice().into()).await?;
-            let reader: Arc<dyn VortexReadAt> = if listed {
-                let listing = fs.head("changed").await?.expect("file exists");
-                fs.open_listing(&listing).await?
-            } else {
-                Arc::new(fs.open_current("changed").await?.1)
+            let reader: Arc<dyn VortexReadAt> = match mode {
+                OpenMode::Listed => {
+                    let listing = fs.head("changed").await?.expect("file exists");
+                    fs.open_listing(&listing).await?
+                }
+                OpenMode::Current => Arc::new(fs.open_current("changed").await?.1),
+                OpenMode::Single => fs.open_read("changed").await?,
             };
             if read_size {
                 assert_eq!(reader.size().await?, 3);

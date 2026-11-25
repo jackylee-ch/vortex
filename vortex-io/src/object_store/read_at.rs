@@ -48,8 +48,7 @@ pub struct ObjectStoreReadAt {
     allocator: BufferAllocatorRef,
     concurrency: usize,
     coalesce_config: Option<CoalesceConfig>,
-    revision: Option<Arc<ReadRevision>>,
-    known_size: Option<u64>,
+    revision: Arc<ReadRevision>,
 }
 
 enum ReadRevision {
@@ -60,17 +59,27 @@ enum ReadRevision {
 struct ObservedObject {
     size: u64,
     e_tag: Option<String>,
+    version: Option<String>,
 }
 
-// A deferred listing describes an earlier lookup. Anchor this reader to its first
-// storage response, whether it is a size lookup or a range with a caller-supplied size.
+// Anchor this reader to its first storage response, whether it is a size lookup
+// or a range with a caller-supplied size.
 fn observe_object(state: &OnceLock<ObservedObject>, meta: &ObjectMeta) -> VortexResult<()> {
     let seen = state.get_or_init(|| ObservedObject {
         size: meta.size,
         e_tag: meta.e_tag.clone(),
+        version: meta
+            .version
+            .as_ref()
+            .filter(|id| id.as_str() != "null")
+            .cloned(),
     });
     vortex_ensure!(
         seen.size == meta.size
+            && seen
+                .version
+                .as_ref()
+                .is_none_or(|version| meta.version.as_ref() == Some(version))
             && seen
                 .e_tag
                 .as_ref()
@@ -84,13 +93,15 @@ fn observe_object(state: &OnceLock<ObservedObject>, meta: &ObjectMeta) -> Vortex
 
 struct PinnedVersion {
     id: String,
+    size: Option<u64>,
     historical: AtomicBool,
 }
 
 impl PinnedVersion {
-    fn new(id: &str) -> Self {
+    fn new(id: &str, size: Option<u64>) -> Self {
         Self {
             id: id.to_owned(),
+            size,
             historical: AtomicBool::new(false),
         }
     }
@@ -117,11 +128,28 @@ impl ObjectStoreReadAt {
     }
 
     /// Create a new object store source with a custom writable buffer allocator.
+    /// Size and range reads on this handle check the first observed object metadata.
     pub fn new_with_allocator(
         store: Arc<dyn ObjectStore>,
         path: ObjectPath,
         handle: Handle,
         allocator: BufferAllocatorRef,
+    ) -> Self {
+        Self::with_revision(
+            store,
+            path,
+            handle,
+            allocator,
+            ReadRevision::Observed(OnceLock::new()),
+        )
+    }
+
+    fn with_revision(
+        store: Arc<dyn ObjectStore>,
+        path: ObjectPath,
+        handle: Handle,
+        allocator: BufferAllocatorRef,
+        revision: ReadRevision,
     ) -> Self {
         let uri = Arc::from(path.to_string());
         Self {
@@ -132,35 +160,40 @@ impl ObjectStoreReadAt {
             allocator,
             concurrency: DEFAULT_CONCURRENCY,
             coalesce_config: Some(CoalesceConfig::object_storage()),
-            revision: None,
-            known_size: None,
+            revision: Arc::new(revision),
         }
     }
 
-    pub(super) fn with_listing_metadata(
-        mut self,
+    pub(super) fn from_listing(
+        store: Arc<dyn ObjectStore>,
+        path: ObjectPath,
+        handle: Handle,
         listing: &FileListing,
         current: Option<ObjectMeta>,
     ) -> Self {
-        self.known_size = current
-            .as_ref()
-            .map(|meta| meta.size)
-            .or_else(|| listing.versioned_size());
         let revision = match &listing.version {
-            Some(version) => ReadRevision::Version(PinnedVersion::new(version.as_str())),
+            Some(version) => {
+                ReadRevision::Version(PinnedVersion::new(version.as_str(), listing.size))
+            }
             None => ReadRevision::Observed(
                 current
                     .map(|meta| {
                         OnceLock::from(ObservedObject {
                             size: meta.size,
                             e_tag: meta.e_tag,
+                            version: meta.version.filter(|id| id != "null"),
                         })
                     })
                     .unwrap_or_default(),
             ),
         };
-        self.revision = Some(Arc::new(revision));
-        self
+        Self::with_revision(
+            store,
+            path,
+            handle,
+            BufferAllocatorRef::statically_allocated(),
+            revision,
+        )
     }
 
     /// Set the concurrency for this source.
@@ -229,7 +262,7 @@ async fn read_object_store_range(
     path: ObjectPath,
     io_handle: Handle,
     allocator: BufferAllocatorRef,
-    revision: Option<Arc<ReadRevision>>,
+    revision: Arc<ReadRevision>,
     request: ReadAtRequest,
 ) -> VortexResult<BufferHandle> {
     let ReadAtRequest {
@@ -248,11 +281,11 @@ async fn read_object_store_range(
             range: Some(GetRange::Bounded(range.clone())),
             ..Default::default()
         },
-        revision.as_deref().and_then(ReadRevision::version),
+        revision.version(),
     )
     .await?;
 
-    if let Some(ReadRevision::Observed(state)) = revision.as_deref() {
+    if let ReadRevision::Observed(state) = revision.as_ref() {
         // An absolute range can still return the old footer from inside a growing object.
         observe_object(state, &response.meta)?;
         vortex_ensure!(
@@ -319,16 +352,16 @@ impl VortexReadAt for ObjectStoreReadAt {
     }
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
-        let observed = match self.revision.as_deref() {
-            Some(ReadRevision::Observed(state)) => state.get().map(|seen| seen.size),
-            _ => None,
+        let known_size = match self.revision.as_ref() {
+            ReadRevision::Observed(state) => state.get().map(|seen| seen.size),
+            ReadRevision::Version(pin) => pin.size,
         };
-        if let Some(size) = self.known_size.or(observed) {
+        if let Some(size) = known_size {
             return async move { Ok(size) }.boxed();
         }
         let store = Arc::clone(&self.store);
         let path = self.path.clone();
-        let revision = self.revision.clone();
+        let revision = Arc::clone(&self.revision);
         async move {
             let result = get_listed_version(
                 |options| store.get_opts(&path, options),
@@ -336,10 +369,10 @@ impl VortexReadAt for ObjectStoreReadAt {
                     head: true,
                     ..Default::default()
                 },
-                revision.as_deref().and_then(ReadRevision::version),
+                revision.version(),
             )
             .await?;
-            if let Some(ReadRevision::Observed(state)) = revision.as_deref() {
+            if let ReadRevision::Observed(state) = revision.as_ref() {
                 observe_object(state, &result.meta)?;
             }
             Ok(result.meta.size)
@@ -357,7 +390,7 @@ impl VortexReadAt for ObjectStoreReadAt {
         let path = self.path.clone();
         let handle = self.handle.clone();
         let allocator = self.allocator.clone();
-        let revision = self.revision.clone();
+        let revision = Arc::clone(&self.revision);
         let io_handle = handle.clone();
         handle
             .spawn_io(read_object_store_range(
@@ -380,7 +413,7 @@ impl VortexReadAt for ObjectStoreReadAt {
         let path = self.path.clone();
         let handle = self.handle.clone();
         let allocator = self.allocator.clone();
-        let revision = self.revision.clone();
+        let revision = Arc::clone(&self.revision);
         let concurrency = self.concurrency.max(1);
         let (mut send, recv) = mpsc::channel(concurrency);
         let io_handle = handle.clone();
@@ -394,7 +427,7 @@ impl VortexReadAt for ObjectStoreReadAt {
                 let path = path.clone();
                 let io_handle = io_handle.clone();
                 let allocator = allocator.clone();
-                let revision = revision.clone();
+                let revision = Arc::clone(&revision);
                 async move {
                     let result = read_object_store_range(
                         store, path, io_handle, allocator, revision, request,
@@ -487,7 +520,7 @@ mod tests {
             result.meta.version = Some(version.to_owned());
             Ok(result)
         };
-        let pin = PinnedVersion::new("v1");
+        let pin = PinnedVersion::new("v1", None);
         pin.historical
             .store(previously_historical, Ordering::Relaxed);
         let result = get_listed_version(read, GetOptions::default(), Some(&pin)).await;
