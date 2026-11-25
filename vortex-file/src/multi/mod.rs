@@ -320,6 +320,7 @@ async fn open_cached_with_version(
         return options.open(source).await;
     }
 
+    let session = options.session();
     if let Some((key, version)) = versioned_key
         && let Some(footer) = session.multi_file().get_footer(key, version, session)?
     {
@@ -494,13 +495,7 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case::by_contents(false)]
-    #[case::by_version(true)]
-    #[tokio::test]
-    async fn reopened_file_uses_the_newly_registered_root_plugin(
-        #[case] versioned: bool,
-    ) -> VortexResult<()> {
+    async fn file_with_aliased_root() -> VortexResult<(VortexSession, ByteBuffer, Alias)> {
         let (session, data) = cached_file_fixture().await?;
         let known = session.open_options().open(Arc::new(data.clone())).await?;
         let root = known.footer().layout().encoding_id();
@@ -517,7 +512,47 @@ mod tests {
             .rposition(|name| name == root.as_str().as_bytes())
             .expect("root layout spec");
         data[pos..pos + alias.len()].copy_from_slice(alias.as_bytes());
-        let data = ByteBuffer::from(data);
+        #[expect(clippy::disallowed_methods, reason = "the alias comes from the file")]
+        let alias = Alias(LayoutId::new(&alias), plugin);
+        Ok((session, ByteBuffer::from(data), alias))
+    }
+
+    #[tokio::test]
+    async fn version_hit_uses_the_open_options_session() -> VortexResult<()> {
+        let (session, bytes, alias) = file_with_aliased_root().await?;
+        session
+            .layouts()
+            .register(LayoutPluginRef::new_arc(Arc::new(alias)));
+        let other = VortexSession::empty()
+            .with::<LayoutSession>()
+            .with::<RuntimeSession>();
+        crate::register_default_encodings(&other);
+        let fs = MetadataFileSystem { bytes };
+        let listing = fs.head("metadata.vortex").await?.expect("file exists");
+        for warm in [false, true] {
+            if warm {
+                open_listed_file(&fs, &listing, &session, &|opts| opts)
+                    .await?
+                    .layout_reader()?;
+            }
+            let result = open_listed_file(&fs, &listing, &session, &|_| other.open_options()).await;
+            assert!(
+                result
+                    .err()
+                    .is_some_and(|err| err.to_string().contains("Invalid encoding ID"))
+            );
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::by_contents(false)]
+    #[case::by_version(true)]
+    #[tokio::test]
+    async fn reopened_file_uses_the_newly_registered_root_plugin(
+        #[case] versioned: bool,
+    ) -> VortexResult<()> {
+        let (session, data, alias) = file_with_aliased_root().await?;
         session.allow_unknown();
         let version = FileVersion::new("v1");
         let key = FileCacheKey::new("plugin.vortex");
@@ -533,16 +568,14 @@ mod tests {
         };
         let placeholder = open().await?;
         assert!(placeholder.layout_reader().is_err());
-        #[expect(clippy::disallowed_methods, reason = "the alias comes from the file")]
-        let alias_id = LayoutId::new(&alias);
-        let alias = Arc::new(Alias(alias_id, plugin));
+        let alias = Arc::new(alias);
         let session_plugin = Arc::downgrade(&alias);
         session.layouts().register(LayoutPluginRef::new_arc(alias));
         let fresh = session.open_options().open(Arc::new(data.clone())).await?;
         fresh.layout_reader()?;
         let cached = open().await?;
         cached.layout_reader()?;
-        drop((known, placeholder, fresh, cached, session));
+        drop((placeholder, fresh, cached, session));
         assert!(session_plugin.upgrade().is_none());
         Ok(())
     }
