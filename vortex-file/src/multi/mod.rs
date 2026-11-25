@@ -347,21 +347,27 @@ impl LayoutReaderFactory for VortexFileReaderFactory {
 #[cfg(test)]
 mod tests {
     use std::fmt;
+    use std::ops::Range;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
     use futures::future::BoxFuture;
+    use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::buffer::BufferHandle;
-    use vortex_array::expr::stats::Precision;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::stats::Precision;
     use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
     use vortex_buffer::ByteBufferMut;
     use vortex_buffer::buffer;
+    use vortex_expr::Expression;
+    use vortex_expr::pack;
     use vortex_io::VortexReadAt;
     use vortex_io::filesystem::FileSystem;
     use vortex_io::session::RuntimeSession;
     use vortex_layout::session::LayoutSession;
+    use vortex_scan::ScanRequest;
     use vortex_session::VortexSession;
 
     use super::*;
@@ -686,6 +692,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn equivalent_filesystems_share_the_decoded_footer() -> VortexResult<()> {
+        let session = VortexSession::empty()
+            .with::<LayoutSession>()
+            .with::<RuntimeSession>()
+            .with::<MultiFileSession>();
+        crate::register_default_encodings(&session);
+        crate::enable_all_registered_array_encodings(&session);
+        let mut output = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut output, buffer![1u32].into_array().to_array_stream())
+            .await?;
+        let bytes = ByteBuffer::from(output);
+        let filesystem = || -> FileSystemRef {
+            Arc::new(UnkeyedFileSystem {
+                bytes: bytes.clone(),
+                expose_uri: false,
+            })
+        };
+        let first = filesystem();
+        let second = filesystem();
+        let listing = first.head("shared.vortex").await?.expect("listed file");
+        let options = |options: VortexOpenOptions| options;
+        let a = open_file(&first, &listing, &session, &options).await?;
+        let b = open_file(&second, &listing, &session, &options).await?;
+        assert!(Arc::ptr_eq(a.footer().layout(), b.footer().layout()));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_versioned_open_without_cache_key_never_uses_relative_uri() -> VortexResult<()> {
         let session = VortexSession::empty()
             .with::<LayoutSession>()
@@ -907,6 +943,66 @@ mod tests {
             fb.metadata_segment("k").map(ByteBuffer::as_slice),
             Some(b"file-b".as_slice())
         );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::within_bounds(2..3, 1)]
+    #[case::past_end(2..5, 1)]
+    #[case::entirely_past_end(7..9, 0)]
+    #[tokio::test]
+    async fn multi_layout_row_range_clamps_to_file_bounds(
+        #[case] row_range: Range<u64>,
+        #[case] expected_rows: u64,
+        #[values(false, true)] empty_projection: bool,
+    ) -> VortexResult<()> {
+        let session = VortexSession::empty()
+            .with::<LayoutSession>()
+            .with::<RuntimeSession>()
+            .with::<MultiFileSession>();
+        crate::register_default_encodings(&session);
+        crate::enable_all_registered_array_encodings(&session);
+
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(
+                &mut bytes,
+                buffer![7u32, 8, 9].into_array().to_array_stream(),
+            )
+            .await?;
+        let file = session
+            .open_options()
+            .open(Arc::new(ByteBuffer::from(bytes)))
+            .await?;
+
+        let source =
+            MultiLayoutDataSource::new_with_first(file.layout_reader()?, vec![], vec![], &session);
+        let mut request = ScanRequest {
+            row_range: Some(row_range),
+            ..Default::default()
+        };
+        if empty_projection {
+            request.projection = pack(
+                std::iter::empty::<(&str, Expression)>(),
+                Nullability::NonNullable,
+            );
+        }
+
+        let scan = source.scan(request).await?;
+        let mut partitions = scan.partitions().try_collect::<Vec<_>>().await?;
+        assert_eq!(partitions.len(), 1);
+        let partition = partitions.pop().expect("one partition");
+        assert_eq!(partition.row_count(), Precision::exact(expected_rows));
+
+        let actual_rows = partition
+            .execute()?
+            .try_fold(
+                0u64,
+                |sum, chunk| async move { Ok(sum + chunk.len() as u64) },
+            )
+            .await?;
+        assert_eq!(actual_rows, expected_rows);
         Ok(())
     }
 }
