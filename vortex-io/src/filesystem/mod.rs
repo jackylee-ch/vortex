@@ -84,14 +84,6 @@ pub struct FileListing {
     pub version: Option<FileVersion>,
 }
 
-impl FileListing {
-    /// Returns the listed size when opening this listing pins reads to the same version.
-    /// Otherwise the opened source must supply its size, since the path may have been replaced.
-    pub fn versioned_size(&self) -> Option<u64> {
-        self.version.as_ref().and(self.size)
-    }
-}
-
 /// A reference-counted handle to a file system.
 pub type FileSystemRef = Arc<dyn FileSystem>;
 
@@ -149,6 +141,13 @@ pub trait FileSystem: Debug + Send + Sync {
             "This filesystem cannot pin a file version"
         );
         self.open_read(&file.path).await
+    }
+
+    /// Returns the length guaranteed by the reader for this listing, if known without I/O.
+    /// A mutable path can change after listing. A pinned revision or a fixed-size handle
+    /// can supply a length before the reader is opened.
+    fn known_size(&self, file: &FileListing) -> Option<u64> {
+        file.version.as_ref().and(file.size)
     }
 
     /// Returns a cache key that uniquely identifies this file within a session.

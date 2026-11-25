@@ -184,6 +184,8 @@ impl FooterDeserializer {
             let cached = cache.prepare(file_size, self.buffer.slice(start..), hint, prepare)?;
             let footer = cached.footer.bind(None, &self.session)?;
             if let Some((key, version)) = version {
+                // A subsequent version hit may have no listed size to validate against.
+                footer.validate_file_size(file_size)?;
                 cache.put_version(key, version, cached);
             }
             footer

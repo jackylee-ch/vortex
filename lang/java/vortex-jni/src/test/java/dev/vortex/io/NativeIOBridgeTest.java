@@ -160,6 +160,11 @@ public final class NativeIOBridgeTest {
     }
 
     private void writePeopleFile(Session session, BufferAllocator allocator, Path path) throws IOException {
+        writePeopleFile(session, allocator, path, "Alice");
+    }
+
+    private void writePeopleFile(Session session, BufferAllocator allocator, Path path, String firstName)
+            throws IOException {
         Schema schema = personSchema();
         VortexWriteSummary summary;
         try (StreamWritable writable = new StreamWritable(path)) {
@@ -170,7 +175,7 @@ public final class NativeIOBridgeTest {
                 IntVector ageVec = (IntVector) root.getVector("age");
                 nameVec.allocateNew(3);
                 ageVec.allocateNew(3);
-                nameVec.setSafe(0, "Alice".getBytes(UTF_8));
+                nameVec.setSafe(0, firstName.getBytes(UTF_8));
                 nameVec.setSafe(1, "Bob".getBytes(UTF_8));
                 nameVec.setSafe(2, "Carol".getBytes(UTF_8));
                 ageVec.setSafe(0, 30);
@@ -302,11 +307,14 @@ public final class NativeIOBridgeTest {
         Session session = Session.create();
 
         writePeopleFile(session, allocator, first);
-        writePeopleFile(session, allocator, second);
+        String secondName = "Zachary with a longer name";
+        writePeopleFile(session, allocator, second, secondName);
+        assertTrue(Files.size(first) != Files.size(second));
 
         try (FileChannelReadable firstReadable = new FileChannelReadable(first);
                 FileChannelReadable secondReadable = new FileChannelReadable(second)) {
             DataSource ds = DataSource.open(session, List.of(firstReadable, secondReadable));
+            assertEquals(new DataSource.ByteSize.Exact(Files.size(first) + Files.size(second)), ds.byteSize());
             // Only the first file is opened eagerly, so the count is an estimate until scanned.
             assertEquals(6L, ds.rowCount().asOptional().orElseThrow());
 
@@ -326,7 +334,7 @@ public final class NativeIOBridgeTest {
                 }
             }
             rows.sort(String::compareTo);
-            assertEquals(List.of("Alice:30", "Alice:30", "Bob:25", "Bob:25", "Carol:40", "Carol:40"), rows);
+            assertEquals(List.of("Alice:30", "Bob:25", "Bob:25", "Carol:40", "Carol:40", secondName + ":30"), rows);
         }
     }
 

@@ -188,7 +188,7 @@ impl MultiFileDataSource {
         let first_reader = first_file.layout_reader()?;
 
         let byte_sizes = std::iter::once(first_file.opened_size)
-            .chain(all_files[1..].iter().map(|(file, _)| file.versioned_size()))
+            .chain(all_files[1..].iter().map(|(file, fs)| fs.known_size(file)))
             .collect();
 
         let factories: Vec<Arc<dyn LayoutReaderFactory>> = all_files[1..]
@@ -252,7 +252,7 @@ pub async fn open_listed_file(
     open_cached_with_version(
         session,
         source,
-        file.versioned_size(),
+        fs.known_size(file),
         None,
         cache_key.as_ref().zip(file.version.as_ref()),
         open_options_fn,
@@ -404,6 +404,49 @@ mod tests {
             .write(&mut data, buffer![11u32, 12].into_array().to_array_stream())
             .await?;
         Ok((session, data.freeze()))
+    }
+
+    #[tokio::test]
+    async fn rejected_footer_is_not_published_by_version() -> VortexResult<()> {
+        let (session, bytes) = cached_file_fixture().await?;
+        let file = session.open_options().open_buffer(bytes.clone())?;
+        let segment = file.footer().segment_map()[0];
+        let mut spec = segment.offset.to_le_bytes().to_vec();
+        spec.extend(segment.length.to_le_bytes());
+        let mut bytes = bytes.to_vec();
+        let offset = bytes
+            .windows(spec.len())
+            .rposition(|s| s == spec)
+            .expect("segment in footer")
+            + size_of::<u64>();
+        bytes[offset..offset + size_of::<u32>()].copy_from_slice(&u32::MAX.to_le_bytes());
+        let source: Arc<dyn VortexReadAt> = Arc::new(ByteBuffer::from(bytes));
+        let key = FileCacheKey::new("file");
+        let version = FileVersion::new("v1");
+        for _ in 0..2 {
+            let opened = open_cached_with_version(
+                &session,
+                Arc::clone(&source),
+                None,
+                None,
+                Some((&key, &version)),
+                &|opts| opts,
+            )
+            .await;
+            assert!(
+                opened
+                    .err()
+                    .is_some_and(|e| e.to_string().contains("past the end")
+                        || e.to_string().contains("out of bounds"))
+            );
+        }
+        assert!(
+            session
+                .multi_file()
+                .get_footer(&key, &version, &session)?
+                .is_none()
+        );
+        Ok(())
     }
 
     #[tokio::test]

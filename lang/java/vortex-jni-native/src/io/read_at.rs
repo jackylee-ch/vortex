@@ -359,6 +359,10 @@ impl FileSystem for JavaFileSystem {
         )))
     }
 
+    fn known_size(&self, file: &FileListing) -> Option<u64> {
+        self.files.get(&file.path).map(|entry| entry.size)
+    }
+
     async fn delete(&self, path: &str) -> VortexResult<()> {
         vortex_bail!("delete('{path}') is not supported by a Java-readable file system")
     }

@@ -83,8 +83,7 @@ fn observe_object(state: &OnceLock<ObservedObject>, meta: &ObjectMeta) -> Vortex
             && seen
                 .e_tag
                 .as_ref()
-                .zip(meta.e_tag.as_ref())
-                .is_none_or(|(before, after)| before == after),
+                .is_none_or(|tag| meta.e_tag.as_ref() == Some(tag)),
         "Object {} changed while reading",
         meta.location
     );
@@ -472,6 +471,21 @@ mod tests {
     use crate::runtime::Executor;
 
     const TEST_DATA: &[u8] = b"object store test data";
+
+    #[tokio::test]
+    async fn range_requires_previously_observed_etag() -> VortexResult<()> {
+        let store = InMemory::new();
+        let path = ObjectPath::from("file");
+        store.put(&path, PutPayload::from_static(TEST_DATA)).await?;
+        let mut meta = store.head(&path).await?;
+        let revision = OnceLock::new();
+        assert!(meta.e_tag.is_some());
+        observe_object(&revision, &meta)?;
+        observe_object(&revision, &meta)?;
+        meta.e_tag = None;
+        assert!(observe_object(&revision, &meta).is_err());
+        Ok(())
+    }
 
     #[rstest::rstest]
     #[case(false, Some("v1"), None, None)]

@@ -36,6 +36,10 @@ impl<F: FileSystem> FileSystem for Compat<F> {
         Ok(Arc::new(Compat::new(read_at)))
     }
 
+    fn known_size(&self, file: &FileListing) -> Option<u64> {
+        self.inner().known_size(file)
+    }
+
     fn cache_key(&self, file: &FileListing) -> Option<FileCacheKey> {
         self.inner().cache_key(file)
     }

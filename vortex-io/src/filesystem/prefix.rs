@@ -30,6 +30,14 @@ impl PrefixFileSystem {
         let prefix = format!("{}/", prefix.trim_matches('/'));
         Self { inner, prefix }
     }
+
+    fn prefixed_listing(&self, file: &FileListing) -> FileListing {
+        FileListing {
+            path: format!("{}{}", self.prefix, file.path.trim_start_matches('/')),
+            size: file.size,
+            version: file.version.clone(),
+        }
+    }
 }
 
 #[async_trait]
@@ -72,15 +80,15 @@ impl FileSystem for PrefixFileSystem {
     }
 
     async fn open_listing(&self, file: &FileListing) -> VortexResult<Arc<dyn VortexReadAt>> {
-        let mut file = file.clone();
-        file.path = format!("{}{}", self.prefix, file.path.trim_start_matches('/'));
-        self.inner.open_listing(&file).await
+        self.inner.open_listing(&self.prefixed_listing(file)).await
+    }
+
+    fn known_size(&self, file: &FileListing) -> Option<u64> {
+        self.inner.known_size(&self.prefixed_listing(file))
     }
 
     fn cache_key(&self, file: &FileListing) -> Option<FileCacheKey> {
-        let mut file = file.clone();
-        file.path = format!("{}{}", self.prefix, file.path.trim_start_matches('/'));
-        self.inner.cache_key(&file)
+        self.inner.cache_key(&self.prefixed_listing(file))
     }
 
     async fn delete(&self, path: &str) -> VortexResult<()> {
