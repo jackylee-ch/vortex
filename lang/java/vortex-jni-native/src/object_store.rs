@@ -12,7 +12,6 @@ use url::Url;
 use vortex::error::VortexError;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
-use vortex::io::filesystem::FileSystemRef;
 use vortex::io::object_store::ObjectStoreFileSystem;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
@@ -25,7 +24,7 @@ pub(crate) fn object_store_fs(
     url: &Url,
     properties: &HashMap<String, String>,
     session: &VortexSession,
-) -> VortexResult<(FileSystemRef, String)> {
+) -> VortexResult<(Arc<ObjectStoreFileSystem>, String)> {
     let (object_store, path) = make_object_store(url, properties)?;
     let fs = ObjectStoreFileSystem::new(object_store, session.handle()).with_tokio_compat();
     Ok((Arc::new(fs), path.to_string()))
@@ -118,6 +117,7 @@ mod tests {
     use vortex::error::vortex_err;
     use vortex::io::filesystem::FileCacheKey;
     use vortex::io::filesystem::FileListing;
+    use vortex::io::filesystem::FileSystem as _;
 
     use super::*;
 

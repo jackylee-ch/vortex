@@ -149,7 +149,8 @@ impl OpenFileReader {
             file
         } else {
             let (fs, fs_path) = resolve_object_store(&url)?;
-            let (file, observed) = open_current_object(&fs, &fs_path, &SESSION).await?;
+            let (file, observed) =
+                open_current_object(&fs, &fs_path, &SESSION, &|opts| opts).await?;
             if observed.version.is_some() {
                 PLANNING_PATHS.insert(path.clone(), ());
             }

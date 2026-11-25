@@ -20,7 +20,6 @@ use object_store::GetResultPayload;
 use object_store::ObjectMeta;
 use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
-use parking_lot::Mutex;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::memory::BufferAllocatorRef;
 use vortex_buffer::Alignment;
@@ -60,55 +59,62 @@ enum ReadRevision {
 #[derive(Default)]
 struct ObservedObject {
     size: OnceLock<u64>,
-    e_tag: OnceLock<String>,
-    version: OnceLock<String>,
-    update: Mutex<()>,
+    // A first response with any validator establishes one immutable snapshot. At most one
+    // subsequent response can strengthen it, by supplying both identifiers together.
+    first: OnceLock<(Option<String>, Option<String>)>,
+    both: OnceLock<(String, String)>,
 }
 
 impl From<ObjectMeta> for ObservedObject {
     fn from(meta: ObjectMeta) -> Self {
+        let version = meta.version.filter(|id| id != "null");
+        let first = if meta.e_tag.is_some() || version.is_some() {
+            OnceLock::from((meta.e_tag, version))
+        } else {
+            OnceLock::new()
+        };
         Self {
             size: OnceLock::from(meta.size),
-            e_tag: meta.e_tag.map(OnceLock::from).unwrap_or_default(),
-            version: meta
-                .version
-                .filter(|id| id != "null")
-                .map(OnceLock::from)
-                .unwrap_or_default(),
-            update: Mutex::default(),
+            first,
+            both: OnceLock::new(),
         }
+    }
+}
+
+impl ObservedObject {
+    fn observe_validators(&self, tag: Option<&String>, version: Option<&String>) -> bool {
+        if let Some((known_tag, known_version)) = self.both.get() {
+            return tag == Some(known_tag) && version == Some(known_version);
+        }
+        if tag.is_none() && version.is_none() {
+            return self.first.get().is_none();
+        }
+        let (first_tag, first_version) =
+            self.first.get_or_init(|| (tag.cloned(), version.cloned()));
+        if first_tag.as_ref() == tag && first_version.as_ref() == version {
+            return true;
+        }
+        let (Some(tag), Some(version)) = (tag, version) else {
+            return false;
+        };
+        if first_tag.as_ref().is_some_and(|known| known != tag)
+            || first_version.as_ref().is_some_and(|known| known != version)
+        {
+            return false;
+        }
+        let (known_tag, known_version) = self.both.get_or_init(|| (tag.clone(), version.clone()));
+        tag == known_tag && version == known_version
     }
 }
 
 fn observe_object(state: &ObservedObject, meta: &ObjectMeta) -> VortexResult<()> {
     let version = meta.version.as_ref().filter(|id| id.as_str() != "null");
     vortex_ensure!(
-        *state.size.get_or_init(|| meta.size) == meta.size,
+        *state.size.get_or_init(|| meta.size) == meta.size
+            && state.observe_validators(meta.e_tag.as_ref(), version),
         "Object {} changed while reading",
         meta.location
     );
-    if state.e_tag.get() == meta.e_tag.as_ref() && state.version.get() == version {
-        return Ok(());
-    }
-
-    // HEAD and GET can expose different validators. Serialize additions so a range with a
-    // conflicting identifier cannot contribute a new one. Stable responses take no mutex.
-    let _update = state.update.lock();
-    vortex_ensure!(
-        state
-            .e_tag
-            .get()
-            .is_none_or(|tag| meta.e_tag.as_ref() == Some(tag))
-            && state.version.get().is_none_or(|id| version == Some(id)),
-        "Object {} changed while reading",
-        meta.location
-    );
-    if let Some(tag) = &meta.e_tag {
-        state.e_tag.get_or_init(|| tag.clone());
-    }
-    if let Some(id) = version {
-        state.version.get_or_init(|| id.clone());
-    }
     Ok(())
 }
 
@@ -484,6 +490,43 @@ mod tests {
     use crate::runtime::Executor;
 
     const TEST_DATA: &[u8] = b"object store test data";
+
+    #[tokio::test]
+    async fn concurrent_ranges_observe_complete_validator_snapshots() -> VortexResult<()> {
+        let store = InMemory::new();
+        let path = ObjectPath::from("file");
+        store.put(&path, PutPayload::from_static(TEST_DATA)).await?;
+        let head = ObjectMeta {
+            e_tag: None,
+            version: None,
+            ..store.head(&path).await?
+        };
+        let responses =
+            [(Some("A"), None), (None, Some("V")), (Some("A"), Some("V"))].map(|(tag, version)| {
+                ObjectMeta {
+                    e_tag: tag.map(str::to_owned),
+                    version: version.map(str::to_owned),
+                    ..head.clone()
+                }
+            });
+        let state = ObservedObject::from(head);
+        let start = Barrier::new(3);
+        let observe = |meta| {
+            start.wait();
+            observe_object(&state, meta).is_ok()
+        };
+        let [tag_only, version_only, both] = std::thread::scope(|scope| {
+            responses
+                .each_ref()
+                .map(|meta| scope.spawn(move || observe(meta)))
+                .map(|worker| worker.join().expect("range observation"))
+        });
+        assert!(both);
+        assert!(!(tag_only && version_only));
+        assert!(observe_object(&state, &responses[0]).is_err());
+        assert!(observe_object(&state, &responses[1]).is_err());
+        observe_object(&state, &responses[2])
+    }
 
     #[tokio::test]
     async fn concurrent_ranges_cannot_establish_conflicting_tags() -> VortexResult<()> {

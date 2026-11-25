@@ -266,6 +266,7 @@ pub async fn open_current_object(
     fs: &vortex_io::object_store::ObjectStoreFileSystem,
     path: &str,
     session: &VortexSession,
+    open_options_fn: &(dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync),
 ) -> VortexResult<(VortexFile, FileListing)> {
     let (file, source) = fs.open_current(path).await?;
     let key = file.version.as_ref().and_then(|_| fs.cache_key(&file));
@@ -275,7 +276,7 @@ pub async fn open_current_object(
         file.size,
         None,
         key.as_ref().zip(file.version.as_ref()),
-        &|options| options,
+        open_options_fn,
     )
     .await?;
     Ok((opened, file))

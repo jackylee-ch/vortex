@@ -24,8 +24,9 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
-use vortex::file::multi::open_listed_file;
+use vortex::file::multi::open_current_object;
 use vortex::file::multi::parse_uri_or_path;
+use vortex::io::filesystem::FileSystem as _;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
@@ -145,15 +146,10 @@ fn open_uri_file(
     let properties = extract_properties(env, options)?;
 
     let (fs, path) = object_store_fs(&url, &properties, session)?;
-    let listing = RUNTIME
-        .block_on(fs.head(&path))?
-        .ok_or_else(|| vortex_err!("File not found: {uri}"))?;
-    Ok(RUNTIME.block_on(open_listed_file(
-        fs.as_ref(),
-        &listing,
-        session,
-        &|options| options.with_include_metadata(include_metadata),
-    ))?)
+    let (file, _) = RUNTIME.block_on(open_current_object(&fs, &path, session, &|options| {
+        options.with_include_metadata(include_metadata)
+    }))?;
+    Ok(file)
 }
 
 /// Open a Vortex file through a caller-provided `dev.vortex.io.NativeReadable`, so no native
