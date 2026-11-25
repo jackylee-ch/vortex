@@ -3,6 +3,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -53,40 +54,60 @@ pub struct ObjectStoreReadAt {
 
 enum ReadRevision {
     Version(PinnedVersion),
-    Observed(Mutex<Option<ObservedObject>>),
+    Observed(ObservedObject),
 }
 
+#[derive(Default)]
 struct ObservedObject {
-    size: u64,
-    e_tag: Option<String>,
-    version: Option<String>,
+    size: OnceLock<u64>,
+    e_tag: OnceLock<String>,
+    version: OnceLock<String>,
+    update: Mutex<()>,
 }
 
-// A HEAD and a range can expose different validators. Accept a new validator only after
-// checking all previous observations, including those made by concurrent range reads.
-fn observe_object(state: &Mutex<Option<ObservedObject>>, meta: &ObjectMeta) -> VortexResult<()> {
+impl From<ObjectMeta> for ObservedObject {
+    fn from(meta: ObjectMeta) -> Self {
+        Self {
+            size: OnceLock::from(meta.size),
+            e_tag: meta.e_tag.map(OnceLock::from).unwrap_or_default(),
+            version: meta
+                .version
+                .filter(|id| id != "null")
+                .map(OnceLock::from)
+                .unwrap_or_default(),
+            update: Mutex::default(),
+        }
+    }
+}
+
+fn observe_object(state: &ObservedObject, meta: &ObjectMeta) -> VortexResult<()> {
     let version = meta.version.as_ref().filter(|id| id.as_str() != "null");
-    let mut state = state.lock();
-    let seen = state.get_or_insert(ObservedObject {
-        size: meta.size,
-        e_tag: None,
-        version: None,
-    });
     vortex_ensure!(
-        seen.size == meta.size
-            && seen.version.as_ref().is_none_or(|id| version == Some(id))
-            && seen
-                .e_tag
-                .as_ref()
-                .is_none_or(|tag| meta.e_tag.as_ref() == Some(tag)),
+        *state.size.get_or_init(|| meta.size) == meta.size,
         "Object {} changed while reading",
         meta.location
     );
-    if seen.version.is_none() {
-        seen.version = version.cloned();
+    if state.e_tag.get() == meta.e_tag.as_ref() && state.version.get() == version {
+        return Ok(());
     }
-    if seen.e_tag.is_none() {
-        seen.e_tag.clone_from(&meta.e_tag);
+
+    // HEAD and GET can expose different validators. Serialize additions so a range with a
+    // conflicting identifier cannot contribute a new one. Stable responses take no mutex.
+    let _update = state.update.lock();
+    vortex_ensure!(
+        state
+            .e_tag
+            .get()
+            .is_none_or(|tag| meta.e_tag.as_ref() == Some(tag))
+            && state.version.get().is_none_or(|id| version == Some(id)),
+        "Object {} changed while reading",
+        meta.location
+    );
+    if let Some(tag) = &meta.e_tag {
+        state.e_tag.get_or_init(|| tag.clone());
+    }
+    if let Some(id) = version {
+        state.version.get_or_init(|| id.clone());
     }
     Ok(())
 }
@@ -140,7 +161,7 @@ impl ObjectStoreReadAt {
             path,
             handle,
             allocator,
-            ReadRevision::Observed(Mutex::default()),
+            ReadRevision::Observed(ObservedObject::default()),
         )
     }
 
@@ -175,11 +196,7 @@ impl ObjectStoreReadAt {
             Some(version) => {
                 ReadRevision::Version(PinnedVersion::new(version.as_str(), listing.size))
             }
-            None => ReadRevision::Observed(Mutex::new(current.map(|meta| ObservedObject {
-                size: meta.size,
-                e_tag: meta.e_tag,
-                version: meta.version.filter(|id| id != "null"),
-            }))),
+            None => ReadRevision::Observed(current.map(ObservedObject::from).unwrap_or_default()),
         };
         Self::with_revision(
             store,
@@ -347,7 +364,7 @@ impl VortexReadAt for ObjectStoreReadAt {
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         let known_size = match self.revision.as_ref() {
-            ReadRevision::Observed(state) => state.lock().as_ref().map(|seen| seen.size),
+            ReadRevision::Observed(state) => state.size.get().copied(),
             ReadRevision::Version(pin) => pin.size,
         };
         if let Some(size) = known_size {
@@ -453,6 +470,7 @@ impl VortexReadAt for ObjectStoreReadAt {
 #[cfg(test)]
 mod tests {
 
+    use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
@@ -466,6 +484,39 @@ mod tests {
     use crate::runtime::Executor;
 
     const TEST_DATA: &[u8] = b"object store test data";
+
+    #[tokio::test]
+    async fn concurrent_ranges_cannot_establish_conflicting_tags() -> VortexResult<()> {
+        let store = InMemory::new();
+        let path = ObjectPath::from("file");
+        store.put(&path, PutPayload::from_static(TEST_DATA)).await?;
+        let mut head = store.head(&path).await?;
+        head.e_tag = None;
+        head.version = None;
+        let revision = ObservedObject::default();
+        observe_object(&revision, &head)?;
+        let responses = ["a", "b"].map(|tag| ObjectMeta {
+            e_tag: Some(tag.to_owned()),
+            ..head.clone()
+        });
+        let barrier = Barrier::new(2);
+        let observe = |meta: &ObjectMeta| {
+            barrier.wait();
+            observe_object(&revision, meta).is_ok()
+        };
+        let accepted = std::thread::scope(|scope| {
+            responses
+                .each_ref()
+                .map(|meta| scope.spawn(move || observe(meta)))
+                .map(|worker| worker.join().expect("range observation"))
+        });
+        assert_ne!(accepted[0], accepted[1]);
+        let winner = usize::from(accepted[1]);
+        let mut rejected = responses[1 - winner].clone();
+        rejected.version = Some("unrelated".to_owned());
+        assert!(observe_object(&revision, &rejected).is_err());
+        observe_object(&revision, &responses[winner])
+    }
 
     #[rstest::rstest]
     #[case::etag(true)]
@@ -503,7 +554,7 @@ mod tests {
         let path = ObjectPath::from("file");
         store.put(&path, PutPayload::from_static(TEST_DATA)).await?;
         let mut meta = store.head(&path).await?;
-        let revision = Mutex::default();
+        let revision = ObservedObject::default();
         assert!(meta.e_tag.is_some());
         observe_object(&revision, &meta)?;
         observe_object(&revision, &meta)?;
